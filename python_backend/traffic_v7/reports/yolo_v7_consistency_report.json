@@ -1,0 +1,59 @@
+{
+  "test_image": "IMG_6510_still.jpeg",
+  "imgsz": 640,
+  "conf": 0.01,
+  "iou_nms": 0.5,
+  "criteria": {
+    "minimum_box_iou": 0.95,
+    "maximum_confidence_abs_diff": 0.03
+  },
+  "same_class_counts": true,
+  "matched_boxes": [
+    {
+      "class_name": "countdown_timer",
+      "pytorch_confidence": 0.7195103168487549,
+      "litert_confidence": 0.7077388167381287,
+      "iou": 0.999622478201328,
+      "confidence_abs_diff": 0.01177150011062622
+    },
+    {
+      "class_name": "countdown_timer",
+      "pytorch_confidence": 0.13078342378139496,
+      "litert_confidence": 0.13005122542381287,
+      "iou": 0.9986399676506587,
+      "confidence_abs_diff": 0.0007321983575820923
+    },
+    {
+      "class_name": "countdown_timer",
+      "pytorch_confidence": 0.025359051302075386,
+      "litert_confidence": 0.02220415323972702,
+      "iou": 0.9937492451059916,
+      "confidence_abs_diff": 0.003154898062348366
+    },
+    {
+      "class_name": "countdown_timer",
+      "pytorch_confidence": 0.024619922041893005,
+      "litert_confidence": 0.022614508867263794,
+      "iou": 0.9997913884987704,
+      "confidence_abs_diff": 0.0020054131746292114
+    },
+    {
+      "class_name": "pedestrian_green",
+      "pytorch_confidence": 0.45257842540740967,
+      "litert_confidence": 0.44951537251472473,
+      "iou": 0.9989710213214793,
+      "confidence_abs_diff": 0.0030630528926849365
+    },
+    {
+      "class_name": "pedestrian_green",
+      "pytorch_confidence": 0.07205791771411896,
+      "litert_confidence": 0.07258056849241257,
+      "iou": 0.996924886348662,
+      "confidence_abs_diff": 0.0005226507782936096
+    }
+  ],
+  "minimum_iou": 0.9937492451059916,
+  "maximum_confidence_abs_diff": 0.01177150011062622,
+  "preliminary_pass": true,
+  "not_accuracy_or_android_validation": true
+}

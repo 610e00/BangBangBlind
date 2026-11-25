@@ -1,0 +1,26 @@
+{
+  "models/yolo_v7_best.pt": {
+    "sha256": "fa6594960a3d18bafc4c01a3fd558f55d9d4b369ebfe034511cee4b703ba1f7d",
+    "size_bytes": 6353194
+  },
+  "models/yolo_v7_640_fp32.tflite": {
+    "sha256": "b2c149f233958ec32f5ab515450a8c34e6e4c4d8b7f813ce4f288eebe7705fae",
+    "size_bytes": 12258616
+  },
+  "models/digit_cnn_v6.pt": {
+    "sha256": "3ca668a3d4e4849cdae166e5a54d1b9858e5ebd0322b8070b11c68dbd2c329ea",
+    "size_bytes": 390871
+  },
+  "models/digit_cnn_v6_48x96_fp32.tflite": {
+    "sha256": "4e5566c9bd78b5f369a9beafa26c40a53a8a5c60bcc3719a8858b6c76e21ff7c",
+    "size_bytes": 384984
+  },
+  "models/digit_cnn_v6_64x64_fp32.tflite": {
+    "sha256": "5749feb5aeb1a72d6eebfcf3823454fc3891c0c51c742fbf6e5c49338e43c60f",
+    "size_bytes": 384108
+  },
+  "orange_guard_v1.py": {
+    "sha256": "b4bb52d6212ba77e48cd7aeadfa5b351f93c760b377dfc5d625af9acdd0be645",
+    "size_bytes": 4681
+  }
+}

@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+*.py.bak
+.DS_Store
+
+# 本機影片測試與診斷圖片
+tests/diagnostics/
+tests/results/
+tests/previews/
+tests/images/
+
+# Traffic v7 local-only artifacts
+diagnostics/
+*.py[cod]
+.pytest_cache/
+*.before_*
+*.py.before_*
+*.log
+*.tmp
+*.bak

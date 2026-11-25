@@ -1,0 +1,7 @@
+
+# Local environments and diagnostics
+.venv-*/
+traffic_v7_diagnostics_local/
+.DS_Store
+__pycache__/
+*.pyc

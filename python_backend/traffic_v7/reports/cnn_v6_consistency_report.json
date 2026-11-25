@@ -1,0 +1,250 @@
+{
+  "input_layout": "NCHW",
+  "input_shape": [
+    1,
+    3,
+    64,
+    64
+  ],
+  "output_shape": [
+    1,
+    10
+  ],
+  "real_image_samples": 30,
+  "all_class_match": true,
+  "maximum_absolute_difference": 7.62939453125e-06,
+  "preliminary_pass": true,
+  "records": [
+    {
+      "sample": "black",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 4.410743713378906e-06
+    },
+    {
+      "sample": "white",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 2.950429916381836e-06
+    },
+    {
+      "sample": "random",
+      "pytorch_digit": 6,
+      "litert_digit": 6,
+      "class_match": true,
+      "max_abs_diff": 7.62939453125e-06
+    },
+    {
+      "sample": "0/test_traffic_scene_117_jpg.rf.a2afd6a28452986322cd425516af2861_0_digit0.jpg",
+      "pytorch_digit": 0,
+      "litert_digit": 0,
+      "class_match": true,
+      "max_abs_diff": 3.814697265625e-06
+    },
+    {
+      "sample": "0/test_traffic_scene_252_jpg.rf.fa2bda1ab5d91fa53d1c1001ba079263_0_digit1.jpg",
+      "pytorch_digit": 0,
+      "litert_digit": 0,
+      "class_match": true,
+      "max_abs_diff": 4.76837158203125e-06
+    },
+    {
+      "sample": "0/test_traffic_scene_326_jpg.rf.638077d665a47ddd92406ad584b05e43_0_digit1.jpg",
+      "pytorch_digit": 0,
+      "litert_digit": 0,
+      "class_match": true,
+      "max_abs_diff": 4.0531158447265625e-06
+    },
+    {
+      "sample": "1/test_traffic_scene_100_jpg.rf.f67d0db213c8f15150335513116ba1df_0_digit0.jpg",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 3.814697265625e-06
+    },
+    {
+      "sample": "1/test_traffic_scene_101_jpg.rf.e972624cc3c23a32e859df6761420182_0_digit0.jpg",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 4.76837158203125e-06
+    },
+    {
+      "sample": "1/test_traffic_scene_102_jpg.rf.fbf93df4e28b40b8c167c0fb5ed4352e_0_digit0.jpg",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 4.291534423828125e-06
+    },
+    {
+      "sample": "2/test_traffic_scene_105_jpg.rf.e7bfd613b352111dc7cc849ed04b4835_0_digit1.jpg",
+      "pytorch_digit": 2,
+      "litert_digit": 2,
+      "class_match": true,
+      "max_abs_diff": 5.0067901611328125e-06
+    },
+    {
+      "sample": "2/test_traffic_scene_130_jpg.rf.c17fb99431615f0755d24e43219eeee8_0_digit0.jpg",
+      "pytorch_digit": 2,
+      "litert_digit": 2,
+      "class_match": true,
+      "max_abs_diff": 5.0067901611328125e-06
+    },
+    {
+      "sample": "2/test_traffic_scene_130_jpg.rf.c17fb99431615f0755d24e43219eeee8_0_digit1.jpg",
+      "pytorch_digit": 2,
+      "litert_digit": 2,
+      "class_match": true,
+      "max_abs_diff": 5.245208740234375e-06
+    },
+    {
+      "sample": "3/test_traffic_scene_150_jpg.rf.4c0904fd958b6e5bcf8bd7ce2c93aa25_0_digit0.jpg",
+      "pytorch_digit": 3,
+      "litert_digit": 3,
+      "class_match": true,
+      "max_abs_diff": 6.198883056640625e-06
+    },
+    {
+      "sample": "3/test_traffic_scene_165_jpg.rf.a3107d85014d76889b954f3e3ebdf13f_0_digit0.jpg",
+      "pytorch_digit": 9,
+      "litert_digit": 9,
+      "class_match": true,
+      "max_abs_diff": 3.084540367126465e-06
+    },
+    {
+      "sample": "3/test_traffic_scene_217_jpg.rf.779f434d90fcb0ef67b14c62c6100170_0_digit0.jpg",
+      "pytorch_digit": 4,
+      "litert_digit": 4,
+      "class_match": true,
+      "max_abs_diff": 4.0531158447265625e-06
+    },
+    {
+      "sample": "4/test_traffic_scene_207_jpg.rf.03ddeac357e0ffef6bc93515ba30988f_0_digit1.jpg",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 4.291534423828125e-06
+    },
+    {
+      "sample": "4/test_traffic_scene_274_jpg.rf.62794cad41d62149ed2c14ab8d0c1283_0_digit0.jpg",
+      "pytorch_digit": 4,
+      "litert_digit": 4,
+      "class_match": true,
+      "max_abs_diff": 4.0531158447265625e-06
+    },
+    {
+      "sample": "4/test_traffic_scene_274_jpg.rf.62794cad41d62149ed2c14ab8d0c1283_0_digit1.jpg",
+      "pytorch_digit": 4,
+      "litert_digit": 4,
+      "class_match": true,
+      "max_abs_diff": 4.172325134277344e-06
+    },
+    {
+      "sample": "5/test_traffic_scene_226_jpg.rf.a22ed1eb86d59ad21103d3c910595d4c_0_digit1.jpg",
+      "pytorch_digit": 6,
+      "litert_digit": 6,
+      "class_match": true,
+      "max_abs_diff": 5.7220458984375e-06
+    },
+    {
+      "sample": "5/test_traffic_scene_282_jpg.rf.6a15e3b48d06704526a35372306c1b8c_0_digit1.jpg",
+      "pytorch_digit": 5,
+      "litert_digit": 5,
+      "class_match": true,
+      "max_abs_diff": 4.649162292480469e-06
+    },
+    {
+      "sample": "5/test_traffic_scene_374_jpg.rf.0b4df45a9442bb8176f3ab6e16d92039_0_digit0.jpg",
+      "pytorch_digit": 2,
+      "litert_digit": 2,
+      "class_match": true,
+      "max_abs_diff": 4.887580871582031e-06
+    },
+    {
+      "sample": "6/test_traffic_scene_102_jpg.rf.fbf93df4e28b40b8c167c0fb5ed4352e_0_digit1.jpg",
+      "pytorch_digit": 6,
+      "litert_digit": 6,
+      "class_match": true,
+      "max_abs_diff": 7.62939453125e-06
+    },
+    {
+      "sample": "6/test_traffic_scene_399_jpg.rf.46f47b59b0f85c94aadac70135a24409_0_digit1.jpg",
+      "pytorch_digit": 8,
+      "litert_digit": 8,
+      "class_match": true,
+      "max_abs_diff": 3.7401914596557617e-06
+    },
+    {
+      "sample": "6/test_traffic_scene_45_jpg.rf.d8937911eb1aea0bcb7ed047c81a46e6_0_digit1.jpg",
+      "pytorch_digit": 6,
+      "litert_digit": 6,
+      "class_match": true,
+      "max_abs_diff": 5.9604644775390625e-06
+    },
+    {
+      "sample": "7/test_traffic_scene_101_jpg.rf.e972624cc3c23a32e859df6761420182_0_digit1.jpg",
+      "pytorch_digit": 7,
+      "litert_digit": 7,
+      "class_match": true,
+      "max_abs_diff": 5.245208740234375e-06
+    },
+    {
+      "sample": "7/test_traffic_scene_344_jpg.rf.181a2e1b2ec9dfd37b2fd1bdcae059eb_0_digit1.jpg",
+      "pytorch_digit": 1,
+      "litert_digit": 1,
+      "class_match": true,
+      "max_abs_diff": 3.814697265625e-06
+    },
+    {
+      "sample": "7/test_traffic_scene_71_jpg.rf.8b0713f3c3e774a517091d2547f4d16e_0_digit1.jpg",
+      "pytorch_digit": 4,
+      "litert_digit": 4,
+      "class_match": true,
+      "max_abs_diff": 4.887580871582031e-06
+    },
+    {
+      "sample": "8/test_traffic_scene_100_jpg.rf.f67d0db213c8f15150335513116ba1df_0_digit1.jpg",
+      "pytorch_digit": 8,
+      "litert_digit": 8,
+      "class_match": true,
+      "max_abs_diff": 4.291534423828125e-06
+    },
+    {
+      "sample": "8/test_traffic_scene_233_jpg.rf.5e6ea423656c5b4a383a1f8473058243_0_digit1.jpg",
+      "pytorch_digit": 6,
+      "litert_digit": 6,
+      "class_match": true,
+      "max_abs_diff": 7.62939453125e-06
+    },
+    {
+      "sample": "8/test_traffic_scene_353_jpg.rf.16059b041587ee7d598172b3a8e93c13_0_digit1.jpg",
+      "pytorch_digit": 8,
+      "litert_digit": 8,
+      "class_match": true,
+      "max_abs_diff": 3.814697265625e-06
+    },
+    {
+      "sample": "9/test_traffic_scene_177_jpg.rf.fca564b86ee9181a1f98621a45eb1c1a_0_digit1.jpg",
+      "pytorch_digit": 8,
+      "litert_digit": 8,
+      "class_match": true,
+      "max_abs_diff": 3.814697265625e-06
+    },
+    {
+      "sample": "9/test_traffic_scene_252_jpg.rf.fa2bda1ab5d91fa53d1c1001ba079263_0_digit0.jpg",
+      "pytorch_digit": 8,
+      "litert_digit": 8,
+      "class_match": true,
+      "max_abs_diff": 5.0067901611328125e-06
+    },
+    {
+      "sample": "9/test_traffic_scene_328_jpg.rf.7fef335516a19334dda1080b7c1d0de1_0_digit0.jpg",
+      "pytorch_digit": 8,
+      "litert_digit": 8,
+      "class_match": true,
+      "max_abs_diff": 4.291534423828125e-06
+    }
+  ]
+}
