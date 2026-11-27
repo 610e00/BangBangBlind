@@ -1,625 +1,787 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:ultralytics_yolo/ultralytics_yolo.dart';
 
 import '../models/obstacle_detection_result.dart';
+
 import '../services/obstacle_alert.dart';
-import '../services/obstacle_config.dart';
 import '../services/obstacle_decision.dart';
 import '../services/obstacle_tracker.dart';
-import '../services/obstacle_ttc_estimator.dart';
 
 class ObstacleController {
   ObstacleController({
     this.modelPath = 'assets/models/best.tflite',
+    Map<String, BoxDistanceThreshold>?
+        calibratedThresholds,
     ObstacleSpeechRequest? onSpeechRequested,
     ObstacleToneRequest? onToneRequested,
-
-    // 舊版呼叫端若仍傳此參數，不會編譯失敗（型別放寬為 Object?）。
-    // 新版不使用它。
-    Object? calibratedThresholds,
-  }) : _alert = ObstacleAlert(
+  })  : _decision = ObstacleDecision(
+          calibratedThresholds: calibratedThresholds,
+        ),
+        _alert = ObstacleAlert(
           onSpeechRequested: onSpeechRequested,
           onToneRequested: onToneRequested,
         );
 
   final String modelPath;
 
-  final Stopwatch _monotonic = Stopwatch()..start();
+  // ====================================
+  // 核心模組
+  // ====================================
 
+  final ObstacleDecision _decision;
   final ObstacleTracker _tracker = ObstacleTracker();
-  final ObstacleTtcEstimator _ttc = ObstacleTtcEstimator();
-  final ObstacleDecision _decision = ObstacleDecision();
   final ObstacleAlert _alert;
 
   YOLO? _yolo;
 
+  // ====================================
+  // 系統狀態
+  // ====================================
+
   bool _isStarted = false;
   bool _isStarting = false;
   bool _isStopping = false;
+
   bool _isProcessingFrame = false;
+
+  Completer<void>? _activeInference;
+
+  // ====================================
+  // 攝影機監控
+  // ====================================
 
   bool _hasReceivedValidFrame = false;
   bool _cameraFailureAnnounced = false;
 
-  bool _firstPredictionLogged = false;
-  bool _firstDetectionLogged = false;
-  bool _csvHeaderLogged = false;
-
   DateTime? _startedAt;
   DateTime? _lastValidFrameAt;
-  DateTime? _lastLogTime;
-
-  // 保證影格時間嚴格遞增。
-  Duration? _lastFrameTime;
 
   Timer? _cameraWatchdog;
-  Completer<void>? _activeInference;
 
-  Map<int, ObstacleTtcEstimate> _lastTtc = {};
+  // ====================================
+  // Debug
+  // ====================================
 
-  final Map<int, Duration> _firstSeenAt = {};
-  final Set<int> _firstValidTtcLogged = {};
-  final Set<String> _unknownKindsLogged = {};
+  bool _firstPredictionLogged = false;
+  bool _firstDetectionLogged = false;
+
+  DateTime? _lastLogTime;
+
+  // ====================================
+  // 防抖
+  // ====================================
+
+  static const Duration _stableDuration =
+      Duration(milliseconds: 300);
+
+  static const Duration _clearDuration =
+      Duration(milliseconds: 700);
+
+  String? _pendingDecisionKey;
+  DateTime? _pendingDecisionSince;
+  DateTime? _noHazardSince;
 
   ObstacleDecisionResult _currentDecision =
       ObstacleDecisionResult.none();
 
-  // ========== 對外介面 ==========
+  // ====================================
+  // 提供給整合端讀取的狀態
+  // ====================================
+
   bool get isStarted => _isStarted;
 
-  bool get hasReceivedValidFrame => _hasReceivedValidFrame;
+  bool get hasReceivedValidFrame =>
+      _hasReceivedValidFrame;
 
-  ObstacleDecisionResult get currentDecision => _currentDecision;
+  ObstacleDecisionResult get currentDecision =>
+      _currentDecision;
 
-  // ========== 啟動 ==========
+  // ====================================
+  // 啟動避障模組
+  // ====================================
+
   Future<void> start() async {
-    if (_isStarted || _isStarting || _isStopping) {
+    if (_isStarted ||
+        _isStarting ||
+        _isStopping) {
       return;
     }
 
     _isStarting = true;
 
     try {
+      // 1. 初始化警示服務
       await _alert.initialize();
+
+      // 2. 載入 YOLO
       await _loadYoloModel();
 
       _isStarted = true;
       _startedAt = DateTime.now();
-      _lastFrameTime = null;
 
+      debugPrint(
+        '避障模型已就緒，'
+        '等待共用 USB 鏡頭的 JPEG 畫面',
+      );
+
+      // 3. 定期檢查是否有有效畫面
       _cameraWatchdog?.cancel();
 
       _cameraWatchdog = Timer.periodic(
         const Duration(seconds: 1),
-        (_) => _checkCameraTimeout(),
+        (_) {
+          _checkCameraTimeout();
+        },
+      );
+    } catch (error) {
+      debugPrint(
+        '避障系統初始化失敗：$error',
       );
 
-      debugPrint('避障模型就緒，等待共用 USB 鏡頭 JPEG 畫面');
-    } catch (error) {
-      debugPrint('避障啟動失敗：$error');
-
       await _cleanupResources();
+
       rethrow;
     } finally {
       _isStarting = false;
     }
   }
 
-  // ========== YOLO 模型載入 ==========
+  // ====================================
+  // 模型載入：GPU 失敗改 CPU
+  // ====================================
+
   Future<void> _loadYoloModel() async {
     try {
-      final gpu = YOLO(
+      final gpuYolo = YOLO(
         modelPath: modelPath,
         task: YOLOTask.detect,
         useGpu: true,
       );
 
-      _yolo = gpu;
+      _yolo = gpuYolo;
 
-      if (!await gpu.loadModel()) {
-        throw StateError('GPU 模型載入失敗');
+      final loaded = await gpuYolo.loadModel();
+
+      if (!loaded) {
+        throw StateError(
+          'GPU 模型載入失敗',
+        );
       }
 
-      debugPrint('YOLO GPU 載入成功');
+      debugPrint(
+        'YOLO GPU 模式載入成功',
+      );
+
       return;
     } catch (error) {
-      debugPrint('GPU 失敗，改 CPU：$error');
+      debugPrint(
+        'GPU 載入失敗，改用 CPU：$error',
+      );
 
-      final failed = _yolo;
+      final failedYolo = _yolo;
       _yolo = null;
 
-      if (failed != null) {
+      if (failedYolo != null) {
         try {
-          await failed.dispose();
-        } catch (e) {
-          debugPrint('GPU 清理失敗：$e');
+          await failedYolo.dispose();
+        } catch (error) {
+          debugPrint(
+            'GPU 模型清理失敗：$error',
+          );
         }
       }
     }
 
-    final cpu = YOLO(
+    final cpuYolo = YOLO(
       modelPath: modelPath,
       task: YOLOTask.detect,
       useGpu: false,
     );
 
-    _yolo = cpu;
+    _yolo = cpuYolo;
 
-    if (!await cpu.loadModel()) {
-      throw StateError('CPU 模型載入失敗');
+    final loaded = await cpuYolo.loadModel();
+
+    if (!loaded) {
+      throw StateError(
+        'CPU 模型載入失敗',
+      );
     }
 
-    debugPrint('YOLO CPU 載入成功');
+    debugPrint(
+      'YOLO CPU 模式載入成功',
+    );
   }
 
-  // 影格時間：優先使用鏡頭擷取時間，並保證嚴格遞增。
-  Duration _resolveFrameTime(
-    Duration receivedElapsed,
-    DateTime receivedWall,
-    DateTime? capturedAt,
-  ) {
-    var t = receivedElapsed;
+  // ====================================
+  // A2：接收共用鏡頭的 JPEG 影格
+  //
+  // 由外部 Camera Service 呼叫。
+  // 不在這裡控制 USB 鏡頭。
+  // ====================================
 
-    if (capturedAt != null) {
-      final age = receivedWall.difference(capturedAt);
-      final adjusted = receivedElapsed - age;
-
-      if (!age.isNegative &&
-          age <= ObstacleConfig.maxCaptureAge &&
-          !adjusted.isNegative) {
-        t = adjusted;
-      }
-    }
-
-    final last = _lastFrameTime;
-
-    if (last != null && t <= last) {
-      t = last + const Duration(milliseconds: 1);
-    }
-
-    _lastFrameTime = t;
-    return t;
-  }
-
-  // ========== 處理鏡頭影格 ==========
-  // 舊版三個位置參數保留，僅新增選填 capturedAt。
   Future<List<ObstacleDetectionResult>> processFrame(
     Uint8List jpegBytes,
     int width,
-    int height, {
-    DateTime? capturedAt,
-  }) async {
-    final yolo = _yolo;
-
+    int height,
+  ) async {
     if (!_isStarted ||
         _isStopping ||
-        _isProcessingFrame ||
-        yolo == null) {
+        _isProcessingFrame) {
       return const [];
     }
 
+    final yolo = _yolo;
+
+    if (yolo == null) {
+      return const [];
+    }
+
+    // 檢查 JPEG 基本格式
     if (width <= 0 ||
         height <= 0 ||
         jpegBytes.length < 4 ||
         jpegBytes[0] != 0xFF ||
         jpegBytes[1] != 0xD8) {
-      debugPrint('無效 JPEG，略過推論');
+      debugPrint(
+        '收到無效 JPEG 畫面，略過推論',
+      );
+
       return const [];
     }
 
-    // 在推論前決定影格時間。
-    final frameTime = _resolveFrameTime(
-      _monotonic.elapsed,
-      DateTime.now(),
-      capturedAt,
-    );
-
+    // 上一張還在推論時，
+    // 新影格直接略過，不排隊。
     _isProcessingFrame = true;
 
-    final done = Completer<void>();
-    _activeInference = done;
+    final completer = Completer<void>();
+    _activeInference = completer;
 
-    final elapsed = Stopwatch()..start();
+    final stopwatch = Stopwatch()..start();
 
     try {
-      // ========== 1. YOLO 推論 ==========
-      final Map<String, dynamic> prediction = await yolo.predict(
+      // =================================
+      // 1. YOLO 推論
+      // =================================
+
+      final Map<String, dynamic> prediction =
+          await yolo.predict(
         jpegBytes,
-        confidenceThreshold: ObstacleConfig.yoloConfidence,
-        iouThreshold: ObstacleConfig.yoloIou,
+
+        // 保留較低的模型入口門檻。
+        // Decision 再依不同類別過濾。
+        confidenceThreshold: 0.25,
+
+        iouThreshold: 0.45,
       );
 
-      elapsed.stop();
+      stopwatch.stop();
+
+      // =================================
+      // 2. 真正推論成功後，
+      //    才記錄有效影格
+      // =================================
 
       _lastValidFrameAt = DateTime.now();
 
       if (!_hasReceivedValidFrame) {
-        debugPrint('收到有效鏡頭影格 ${width}x$height');
+        debugPrint(
+          'A5：成功收到並推論鏡頭影格 '
+          '${width}x$height',
+        );
       }
 
       _hasReceivedValidFrame = true;
       _cameraFailureAnnounced = false;
 
+      // =================================
+      // 3. 第一次結果 Log
+      // =================================
+
       if (!_firstPredictionLogged) {
         _firstPredictionLogged = true;
 
-        debugPrint('YOLO 欄位：${prediction.keys.toList()}');
+        debugPrint(
+          'YOLO 回傳欄位：'
+          '${prediction.keys.toList()}',
+        );
 
-        final raw = prediction['detections'];
+        final raw =
+            prediction['detections'];
 
         if (raw is List && raw.isNotEmpty) {
-          debugPrint('第一筆 detection：${raw.first}');
+          debugPrint(
+            '第一筆原始 detection：'
+            '${raw.first}',
+          );
         }
       }
 
-      // ========== 2. 解析辨識框 ==========
-      final detections = _convertPrediction(prediction);
+      // =================================
+      // 4. A1：解析偵測框
+      // =================================
 
-      if (detections.isNotEmpty && !_firstDetectionLogged) {
+      final detections =
+          _convertPrediction(prediction);
+
+      if (detections.isNotEmpty &&
+          !_firstDetectionLogged) {
         _firstDetectionLogged = true;
-        debugPrint('成功解析 ${detections.length} 個框');
+
+        debugPrint(
+          'A1：解析成功，'
+          'parsed boxes > 0，'
+          '數量=${detections.length}',
+        );
       }
 
-      // ========== 3. Tracker ==========
-      final tracked = _tracker.update(
-        detections,
-        timestamp: frameTime,
-      );
+      // =================================
+      // 5. Tracker：追蹤同一物件
+      // =================================
 
-      // ========== 4. TTC Estimator ==========
-      final ttcMap = _ttc.update(
-        tracked,
-        timestamp: frameTime,
-      );
+      final tracked =
+          _tracker.update(detections);
 
-      _ttc.retainTracks(_tracker.activeTrackIds);
+      final activeIds =
+          _tracker.activeTrackIds;
 
-      _lastTtc = ttcMap;
+      // 清理已消失追蹤 ID 的狀態
+      _decision.retainTracks(activeIds);
+      _alert.retainTracks(activeIds);
 
-      // ========== 5. Decision ==========
-      final result = _decision.analyze(
-        tracked,
-        ttcMap,
-        timestamp: frameTime,
-      );
+      // =================================
+      // 6. Decision：
+      // 五區、信心值、2m、1.5m
+      // =================================
 
-      _currentDecision = result;
+      final decision =
+          _decision.analyze(tracked);
 
-      // 只有 Decision 判定 CLEARED 或 7 秒過期回收，才忘掉語音紀錄。
-      // 不使用 Tracker 的回收 ID（2.5 秒），避免提早重播。
-      _alert.forgetTracks({
-        ..._decision.clearedTrackIds,
-        ..._decision.retiredTrackIds,
-      });
+      // =================================
+      // 7. Alert：
+      // 2m 叮兩聲，1.5m 加快
+      // =================================
 
-      // ========== 6. TTC 建立延遲與事件 Log ==========
-      for (final d in tracked) {
-        final id = d.trackId;
-        if (id == null) continue;
+      await _handleDecision(decision);
 
-        _firstSeenAt.putIfAbsent(id, () => frameTime);
-
-        if (ttcMap[id]?.reliable == true &&
-            _firstValidTtcLogged.add(id)) {
-          final latency = frameTime - _firstSeenAt[id]!;
-
-          debugPrint(
-            'Track #$id 首次可靠 TTC 延遲：'
-            '${latency.inMilliseconds}ms',
-          );
-        }
-      }
-
-      final retired = {
-        ..._decision.retiredTrackIds,
-        ..._tracker.retiredTrackIds,
-      };
-
-      for (final id in retired) {
-        if (_firstSeenAt.containsKey(id) &&
-            !_firstValidTtcLogged.contains(id)) {
-          debugPrint(
-            '事件：Track #$id 出現過但從未建立可靠 TTC',
-          );
-        }
-
-        _firstSeenAt.remove(id);
-        _firstValidTtcLogged.remove(id);
-      }
-
-      // ========== 7. Alert ==========
-      if (ObstacleConfig.enableTtcAlerts) {
-        await _alert.handle(result);
-      } else {
-        // 觀察模式只輸出 TTC Log，不播放任何避障警示，
-        // 也不使用舊的固定框寬警示。
-        await _alert.handle(ObstacleDecisionResult.none());
-      }
-
-      // ========== 8. Log ==========
-      _logCsv(frameTime, tracked, result);
+      // =================================
+      // 8. 診斷 Log
+      // =================================
 
       _logResults(
-        elapsed.elapsedMilliseconds,
+        stopwatch.elapsedMilliseconds,
         tracked,
-        result,
+        decision,
       );
 
-      // 回傳追蹤框，供 UI 繪製。
+      // 供整合端顯示偵測框
       return tracked;
     } catch (error) {
-      debugPrint('避障影格處理失敗：$error');
-
-      // 這張失敗不能拿舊框當新觀測，只讓 Decision 保留既有狀態。
-      final failTime = _resolveFrameTime(
-        _monotonic.elapsed,
-        DateTime.now(),
-        null,
+      debugPrint(
+        'YOLO 推論失敗：$error',
       );
 
-      final held = _decision.analyze(
-        const [],
-        const {},
-        timestamp: failTime,
+      // 推論失敗不能用舊框繼續警示
+      await _alert.handle(
+        ObstacleDecisionResult.none(),
       );
-
-      _currentDecision = held;
-
-      if (ObstacleConfig.enableTtcAlerts) {
-        await _alert.handle(held);
-      }
 
       return const [];
     } finally {
-      if (elapsed.isRunning) {
-        elapsed.stop();
+      if (stopwatch.isRunning) {
+        stopwatch.stop();
       }
 
       _isProcessingFrame = false;
 
-      if (!done.isCompleted) {
-        done.complete();
+      if (!completer.isCompleted) {
+        completer.complete();
       }
 
-      if (identical(_activeInference, done)) {
+      if (identical(
+        _activeInference,
+        completer,
+      )) {
         _activeInference = null;
       }
     }
   }
 
-  // ========== 解析 YOLO 結果 ==========
-  List<ObstacleDetectionResult> _convertPrediction(
+  // ====================================
+  // A1：解析 YOLO 結果
+  //
+  // 優先使用 detections。
+  // 兼容部分版本的 boxes。
+  // ====================================
+
+  List<ObstacleDetectionResult>
+      _convertPrediction(
     Map<String, dynamic> prediction,
   ) {
-    final dynamic raw = prediction['detections'] is List
-        ? prediction['detections']
-        : prediction['boxes'];
+    final dynamic raw =
+        prediction['detections'] is List
+            ? prediction['detections']
+            : prediction['boxes'];
 
-    final output = <ObstacleDetectionResult>[];
+    final results =
+        <ObstacleDetectionResult>[];
 
-    if (raw is! List) return output;
+    if (raw is! List) {
+      debugPrint(
+        'YOLO 結果沒有可用的 '
+        'detections / boxes 清單',
+      );
+
+      return results;
+    }
 
     for (final item in raw) {
-      if (item is! Map) continue;
-
-      final d = <String, dynamic>{};
-
-      for (final entry in item.entries) {
-        d[entry.key.toString()] = entry.value;
+      if (item is! Map) {
+        continue;
       }
 
-      final kind = (d['className'] ??
-              d['class_name'] ??
-              d['label'] ??
-              d['name'] ??
-              d['class'] ??
-              '')
-          .toString()
-          .trim();
+      final detection = <String, dynamic>{};
 
-      final conf = _number(d['confidence'] ?? d['score']);
+      for (final entry in item.entries) {
+        detection[entry.key.toString()] =
+            entry.value;
+      }
 
-      final box = _readNormalizedBox(d['normalizedBox']) ??
-          _readNormalizedBox(d);
+      // 類別名稱
+      final objectType = (
+        detection['className'] ??
+        detection['class_name'] ??
+        detection['label'] ??
+        detection['name'] ??
+        detection['class'] ??
+        ''
+      ).toString().trim();
 
-      if (kind.isEmpty ||
-          conf == null ||
-          !conf.isFinite ||
-          conf < 0 ||
-          conf > 1 ||
+      // 信心值
+      final confidence = _toDouble(
+        detection['confidence'] ??
+        detection['score'],
+      );
+
+      // normalizedBox 或 x1_norm 格式
+      final box =
+          _readNormalizedBox(
+            detection['normalizedBox'],
+          ) ??
+          _readNormalizedBox(detection);
+
+      if (objectType.isEmpty ||
+          confidence == null ||
+          !confidence.isFinite ||
+          confidence < 0 ||
+          confidence > 1 ||
           box == null) {
         continue;
       }
 
-      // 類別名稱不在預期清單時只提醒一次，
-      // 否則 TTC 會一直回報 unknown_class。
-      if (!ObstacleConfig.isKnownKind(kind) &&
-          _unknownKindsLogged.add(kind)) {
-        debugPrint(
-          '警告：模型輸出未知類別 "$kind"，'
-          '請確認與 ObstacleConfig.knownKinds 一致',
-        );
-      }
-
-      output.add(
+      results.add(
         ObstacleDetectionResult(
-          objectType: kind,
-          confidence: conf,
+          objectType: objectType,
+          confidence: confidence,
           box: box,
         ),
       );
     }
 
-    return output;
+    return results;
   }
 
-  // ========== 讀取標準化框座標 ==========
+  // ====================================
+  // 解析標準化座標
+  // ====================================
+
   Rect? _readNormalizedBox(dynamic raw) {
     if (raw is Rect) {
       return _clampBox(raw);
     }
 
-    if (raw is! Map) return null;
+    if (raw is! Map) {
+      return null;
+    }
 
-    final b = <String, dynamic>{};
+    final box = <String, dynamic>{};
 
     for (final entry in raw.entries) {
-      b[entry.key.toString()] = entry.value;
+      box[entry.key.toString()] =
+          entry.value;
     }
 
-    final l = _number(b['left'] ?? b['x1_norm']);
-    final t = _number(b['top'] ?? b['y1_norm']);
-    final r = _number(b['right'] ?? b['x2_norm']);
-    final bottom = _number(b['bottom'] ?? b['y2_norm']);
+    final left = _toDouble(
+      box['left'] ?? box['x1_norm'],
+    );
 
-    if (l == null || t == null || r == null || bottom == null) {
+    final top = _toDouble(
+      box['top'] ?? box['y1_norm'],
+    );
+
+    final right = _toDouble(
+      box['right'] ?? box['x2_norm'],
+    );
+
+    final bottom = _toDouble(
+      box['bottom'] ?? box['y2_norm'],
+    );
+
+    if (left == null ||
+        top == null ||
+        right == null ||
+        bottom == null) {
       return null;
     }
 
-    return _clampBox(Rect.fromLTRB(l, t, r, bottom));
+    return _clampBox(
+      Rect.fromLTRB(
+        left,
+        top,
+        right,
+        bottom,
+      ),
+    );
   }
 
-  Rect? _clampBox(Rect b) {
-    if (!b.left.isFinite ||
-        !b.right.isFinite ||
-        !b.top.isFinite ||
-        !b.bottom.isFinite) {
+  // ====================================
+  // 座標限制在 0～1
+  // ====================================
+
+  Rect? _clampBox(Rect raw) {
+    if (!raw.left.isFinite ||
+        !raw.top.isFinite ||
+        !raw.right.isFinite ||
+        !raw.bottom.isFinite) {
       return null;
     }
 
-    final l = b.left.clamp(0.0, 1.0).toDouble();
-    final t = b.top.clamp(0.0, 1.0).toDouble();
-    final r = b.right.clamp(0.0, 1.0).toDouble();
-    final bottom = b.bottom.clamp(0.0, 1.0).toDouble();
+    final left =
+        raw.left.clamp(0.0, 1.0).toDouble();
 
-    return r > l && bottom > t
-        ? Rect.fromLTRB(l, t, r, bottom)
-        : null;
-  }
+    final top =
+        raw.top.clamp(0.0, 1.0).toDouble();
 
-  double? _number(dynamic v) {
-    if (v is num) {
-      return v.toDouble();
+    final right =
+        raw.right.clamp(0.0, 1.0).toDouble();
+
+    final bottom =
+        raw.bottom.clamp(0.0, 1.0).toDouble();
+
+    if (right <= left || bottom <= top) {
+      return null;
     }
 
-    if (v is String) {
-      return double.tryParse(v);
+    return Rect.fromLTRB(
+      left,
+      top,
+      right,
+      bottom,
+    );
+  }
+
+  double? _toDouble(dynamic value) {
+    if (value is num) {
+      return value.toDouble();
+    }
+
+    if (value is String) {
+      return double.tryParse(value);
     }
 
     return null;
   }
 
-  // ========== 攝影機逾時監控 ==========
+  // ====================================
+  // 警示狀態穩定處理
+  // ====================================
+
+  Future<void> _handleDecision(
+    ObstacleDecisionResult next,
+  ) async {
+    final now = DateTime.now();
+
+    // =================================
+    // 沒有障礙物：
+    // 不繼續播放短音
+    // =================================
+
+    if (next.warningType ==
+        ObstacleWarningType.none) {
+      await _alert.handle(
+        ObstacleDecisionResult.none(),
+      );
+
+      _pendingDecisionKey = null;
+      _pendingDecisionSince = null;
+
+      _noHazardSince ??= now;
+
+      // 保留原本 700ms 的狀態清除緩衝
+      if (_currentDecision.warningType !=
+              ObstacleWarningType.none &&
+          now.difference(_noHazardSince!) >=
+              _clearDuration) {
+        _currentDecision =
+            ObstacleDecisionResult.none();
+
+        _noHazardSince = null;
+      }
+
+      return;
+    }
+
+    _noHazardSince = null;
+
+    // =================================
+    // 1.5m：追蹤已確認後立即警示
+    // =================================
+
+    final isNear =
+        next.warningType ==
+            ObstacleWarningType.frontDanger ||
+        next.warningType ==
+            ObstacleWarningType.sideCritical;
+
+    if (isNear) {
+      _currentDecision = next;
+
+      _pendingDecisionKey = null;
+      _pendingDecisionSince = null;
+
+      await _alert.handle(next);
+      return;
+    }
+
+    // =================================
+    // 2m：一般警示先穩定 300ms
+    // =================================
+
+    final key = _decisionKey(next);
+
+    if (_currentDecision.warningType !=
+            ObstacleWarningType.none &&
+        _decisionKey(_currentDecision) == key) {
+      _currentDecision = next;
+
+      _pendingDecisionKey = null;
+      _pendingDecisionSince = null;
+
+      await _alert.handle(next);
+      return;
+    }
+
+    // 新狀態第一次出現
+    if (_pendingDecisionKey != key) {
+      _pendingDecisionKey = key;
+      _pendingDecisionSince = now;
+      return;
+    }
+
+    _pendingDecisionSince ??= now;
+
+    // 持續 300ms 才成立
+    if (now.difference(_pendingDecisionSince!) >=
+        _stableDuration) {
+      _currentDecision = next;
+
+      _pendingDecisionKey = null;
+      _pendingDecisionSince = null;
+
+      await _alert.handle(next);
+    }
+  }
+
+  // ====================================
+  // 判斷是否同一種警示
+  // ====================================
+
+  String _decisionKey(
+    ObstacleDecisionResult result,
+  ) {
+    return '${result.trackId ?? 'none'}-'
+        '${result.direction?.name ?? 'none'}-'
+        '${result.warningType.name}';
+  }
+
+  // ====================================
+  // A5：攝影機影格逾時監控
+  // ====================================
+
   void _checkCameraTimeout() {
-    if (!_isStarted || _isStopping || _cameraFailureAnnounced) {
+    if (!_isStarted ||
+        _isStopping ||
+        _cameraFailureAnnounced) {
       return;
     }
 
     final now = DateTime.now();
 
+    // 模型已啟動，但一直沒有有效畫面
     if (!_hasReceivedValidFrame) {
       if (_startedAt != null &&
           now.difference(_startedAt!) >=
-              ObstacleConfig.cameraTimeout) {
-        unawaited(notifyCameraFailure('尚未收到有效鏡頭畫面'));
+              const Duration(seconds: 5)) {
+        unawaited(
+          notifyCameraFailure(
+            '尚未收到有效的鏡頭畫面',
+          ),
+        );
       }
-    } else if (_lastValidFrameAt != null &&
+
+      return;
+    }
+
+    // 原本有畫面，後來中斷
+    if (_lastValidFrameAt != null &&
         now.difference(_lastValidFrameAt!) >=
-            ObstacleConfig.cameraTimeout) {
-      unawaited(notifyCameraFailure('鏡頭影格或模型推論逾時'));
+            const Duration(seconds: 5)) {
+      unawaited(
+        notifyCameraFailure(
+          '鏡頭影格或模型推論已逾時',
+        ),
+      );
     }
   }
 
-  // ========== 攝影機異常 ==========
+  // ====================================
+  // 提供共用 Camera Service 呼叫
+  // ====================================
+
   Future<void> notifyCameraFailure([
     String reason = '鏡頭連線異常',
   ]) async {
-    if (_cameraFailureAnnounced || _isStopping || !_isStarted) {
+    if (_cameraFailureAnnounced ||
+        _isStopping ||
+        !_isStarted) {
       return;
     }
 
     _cameraFailureAnnounced = true;
     _hasReceivedValidFrame = false;
 
-    debugPrint('避障鏡頭異常：$reason');
+    debugPrint(
+      'A5：攝影機異常：$reason',
+    );
 
     _tracker.clear();
-    _ttc.clear();
     _decision.clear();
-
-    _lastTtc = {};
-    _lastFrameTime = null;
-
-    _firstSeenAt.clear();
-    _firstValidTtcLogged.clear();
-
-    _currentDecision = ObstacleDecisionResult.none();
+    _resetDecisionState();
 
     await _alert.reset();
     await _alert.announceCameraFailure();
   }
 
-  // ========== 每張影格 CSV Log（可關閉） ==========
-  void _logCsv(
-    Duration frameTime,
-    List<ObstacleDetectionResult> tracked,
-    ObstacleDecisionResult result,
-  ) {
-    if (!ObstacleConfig.enableFrameCsvLog || !kDebugMode) {
-      return;
-    }
+  // ====================================
+  // Debug Log
+  // ====================================
 
-    if (!_csvHeaderLogged) {
-      _csvHeaderLogged = true;
-
-      debugPrint(
-        'CSV_HEADER,time_ms,track,class,stable,conf,width,'
-        'center_x,hits,ttc,ttc_reason,r2,samples,'
-        'decision,state,hold_age_ms,decision_reason',
-      );
-    }
-
-    final ms = frameTime.inMilliseconds;
-
-    for (final d in tracked) {
-      final e = _lastTtc[d.trackId];
-      final isDecisionTrack = result.trackId == d.trackId;
-
-      debugPrint(
-        'CSV,$ms,${d.trackId},${d.objectType},'
-        '${d.stableObjectType ?? '-'},'
-        '${d.confidence.toStringAsFixed(2)},'
-        '${d.box.width.toStringAsFixed(3)},'
-        '${d.box.center.dx.toStringAsFixed(3)},'
-        '${d.trackHits},'
-        '${e?.seconds?.toStringAsFixed(2) ?? 'NA'},'
-        '${e?.reason ?? 'unknown'},'
-        '${e?.r2?.toStringAsFixed(2) ?? '-'},'
-        '${e?.samples ?? 0},'
-        '${isDecisionTrack ? result.warningType.name : '-'},'
-        '${isDecisionTrack ? result.riskState.name : '-'},'
-        '${isDecisionTrack ? (result.holdAge?.inMilliseconds ?? '-') : '-'},'
-        '${isDecisionTrack ? result.reason : '-'}',
-      );
-    }
-
-    // 沒有本張偵測、但仍有 HOLD 輸出的情況。
-    if (tracked.isEmpty &&
-        result.warningType != ObstacleWarningType.none) {
-      debugPrint(
-        'CSV,$ms,${result.trackId},-,-,-,-,-,-,NA,no_detection,-,0,'
-        '${result.warningType.name},${result.riskState.name},'
-        '${result.holdAge?.inMilliseconds ?? '-'},${result.reason}',
-      );
-    }
-  }
-
-  // ========== 摘要 Log（每 2 秒） ==========
   void _logResults(
-    int ms,
+    int elapsedMs,
     List<ObstacleDetectionResult> tracked,
     ObstacleDecisionResult result,
   ) {
@@ -627,77 +789,83 @@ class ObstacleController {
 
     if (_lastLogTime != null &&
         now.difference(_lastLogTime!) <
-            ObstacleConfig.diagnosticLogEvery) {
+            const Duration(seconds: 2)) {
       return;
     }
 
     _lastLogTime = now;
 
-    debugPrint('YOLO ${ms}ms，本幀框數=${tracked.length}');
+    debugPrint(
+      'YOLO 推論 ${elapsedMs}ms，'
+      '本幀框數=${tracked.length}',
+    );
 
     for (final d in tracked) {
-      final e = _lastTtc[d.trackId];
-
       debugPrint(
-        'Track=${d.trackId} '
-        '${d.objectType} '
-        'stable=${d.stableObjectType} '
+        'Track #${d.trackId} '
+        '類別=${d.objectType} '
+        '穩定類別=${d.stableObjectType} '
         'conf=${d.confidence.toStringAsFixed(2)} '
         'hits=${d.trackHits} '
         'width=${d.box.width.toStringAsFixed(3)} '
-        'TTC=${e?.seconds?.toStringAsFixed(2) ?? 'N/A'} '
-        'reason=${e?.reason ?? 'unknown'} '
-        'R2=${e?.r2?.toStringAsFixed(2) ?? '-'}',
+        'height=${d.box.height.toStringAsFixed(3)}',
       );
     }
 
     debugPrint(
-      'Decision=${result.warningType.name} '
-      'state=${result.riskState.name} '
-      'direction=${result.direction?.name} '
-      'id=${result.trackId} '
-      'group=${result.groupKey ?? '-'} '
-      'holdAge=${result.holdAge?.inMilliseconds ?? '-'}ms '
-      'reason=${result.reason}',
+      '警示=${result.warningType.name}，'
+      '方向=${result.direction?.name}，'
+      '追蹤 ID=${result.trackId}',
     );
   }
 
-  // ========== 清理資源 ==========
+  // ====================================
+  // 重設判斷狀態
+  // ====================================
+
+  void _resetDecisionState() {
+    _pendingDecisionKey = null;
+    _pendingDecisionSince = null;
+    _noHazardSince = null;
+
+    _currentDecision =
+        ObstacleDecisionResult.none();
+  }
+
+  // ====================================
+  // 清理避障資源
+  // ====================================
+
   Future<void> _cleanupResources() async {
     _cameraWatchdog?.cancel();
     _cameraWatchdog = null;
 
-    final inFlight = _activeInference;
+    // 等目前推論完成
+    final active = _activeInference;
 
-    if (inFlight != null && !inFlight.isCompleted) {
-      await inFlight.future;
+    if (active != null &&
+        !active.isCompleted) {
+      await active.future;
     }
 
-    final model = _yolo;
+    final yolo = _yolo;
     _yolo = null;
 
-    if (model != null) {
+    if (yolo != null) {
       try {
-        await model.dispose();
-      } catch (e) {
-        debugPrint('YOLO 清理失敗：$e');
+        await yolo.dispose();
+      } catch (error) {
+        debugPrint(
+          'YOLO dispose 失敗：$error',
+        );
       }
     }
 
     await _alert.stop();
 
     _tracker.clear();
-    _ttc.clear();
     _decision.clear();
-
-    _lastTtc = {};
-    _lastFrameTime = null;
-
-    _firstSeenAt.clear();
-    _firstValidTtcLogged.clear();
-    _unknownKindsLogged.clear();
-
-    _currentDecision = ObstacleDecisionResult.none();
+    _resetDecisionState();
 
     _isStarted = false;
     _isProcessingFrame = false;
@@ -708,16 +876,20 @@ class ObstacleController {
 
     _startedAt = null;
     _lastValidFrameAt = null;
-    _lastLogTime = null;
 
     _firstPredictionLogged = false;
     _firstDetectionLogged = false;
-    _csvHeaderLogged = false;
+    _lastLogTime = null;
   }
 
-  // ========== 停止 ==========
+  // ====================================
+  // 停止避障模組
+  // ====================================
+
   Future<void> stop() async {
-    if (_isStopping) return;
+    if (_isStopping) {
+      return;
+    }
 
     while (_isStarting) {
       await Future<void>.delayed(
@@ -734,7 +906,10 @@ class ObstacleController {
     try {
       await _cleanupResources();
 
-      debugPrint('避障已停止');
+      debugPrint(
+        '避障模組已停止，'
+        '不會釋放團隊共用 USB 鏡頭',
+      );
     } finally {
       _isStopping = false;
     }

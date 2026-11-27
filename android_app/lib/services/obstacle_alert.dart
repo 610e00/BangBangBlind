@@ -1,58 +1,62 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 
-import 'obstacle_config.dart';
 import 'obstacle_decision.dart';
 
-// 對外回呼簽章不改。
-typedef ObstacleSpeechRequest = Future<void> Function(
+// ====================================
+// 共用 TTS 服務接口
+// ====================================
+
+typedef ObstacleSpeechRequest =
+    Future<void> Function(
   String text,
   int priority,
 );
 
-typedef ObstacleToneRequest = Future<void> Function(
+// ====================================
+// 共用音效服務接口
+// ====================================
+
+typedef ObstacleToneRequest =
+    Future<void> Function(
   ObstacleToneEvent event,
 );
 
-// 全部保留，整合端可能用 switch。
+// ====================================
+// 提示音種類
+// ====================================
+
 enum ObstacleToneKind {
   frontDouble,
   leftDouble,
   rightDouble,
+
   frontFast,
   leftFast,
   rightFast,
+
   stop,
 }
 
 class ObstacleToneEvent {
+  final ObstacleToneKind kind;
+  final int priority;
+  final Uint8List? wavBytes;
+
   const ObstacleToneEvent({
     required this.kind,
     required this.priority,
     this.wavBytes,
   });
-
-  final ObstacleToneKind kind;
-  final int priority;
-  final Uint8List? wavBytes;
 }
 
-class _SpeechJob {
-  const _SpeechJob(
-    this.key,
-    this.text,
-    this.priority,
-    this.createdAt,
-  );
-
-  final String key;
-  final String text;
-  final int priority;
-  final Duration createdAt;
-}
+// ====================================
+// 避障警示服務
+// ====================================
 
 class ObstacleAlert {
   ObstacleAlert({
@@ -63,366 +67,278 @@ class ObstacleAlert {
   final ObstacleSpeechRequest? onSpeechRequested;
   final ObstacleToneRequest? onToneRequested;
 
-  final Stopwatch _clock = Stopwatch()..start();
+  // 同一個物件是否已經叮兩聲
+  final Set<int> _dingedTrackIds = {};
 
-  final Set<int> _dingedIds = {};
-  final Set<int> _spokenIds = {};
+  // 同一個物件是否已經播報 TTS
+  final Set<int> _spokenTrackIds = {};
 
-  // 已播報過「前有障礙物」的群組成員。
-  final List<Set<int>> _spokenGroups = [];
+  // 快速短音的節奏控制
+  int? _lastFastTrackId;
+  ObstacleToneKind? _lastFastToneKind;
+  DateTime? _lastFastToneAt;
 
-  final List<_SpeechJob> _speechQueue = [];
+  // 快速短音每 0.6 秒一次
+  static const Duration _fastInterval =
+      Duration(milliseconds: 600);
 
-  final Map<ObstacleToneKind, Uint8List> _sounds = {};
-
-  Duration? _lastSpeechAt;
-  Duration? _lastFastAt;
-  Duration? _lastToneAt;
-  Duration? _toneBusySince;
-
-  int? _lastFastId;
-  ObstacleToneKind? _lastFastKind;
-
-  Timer? _speechTimer;
-
-  bool _speechBusy = false;
+  // 避免提示音同時重疊播放
   bool _toneBusy = false;
-  bool _toneActive = false;
+  bool _hasTone = false;
 
+  // 音效失效控制
   int _toneEpoch = 0;
-  int _toneToken = 0;
 
-  AudioPlayer? _player;
+  AudioPlayer? _tonePlayer;
+
+  // 已產生的音效快取
+  final Map<ObstacleToneKind, Uint8List>
+      _soundCache = {};
+
+  // ====================================
+  // 初始化
+  // ====================================
 
   Future<void> initialize() async {
-    if (onToneRequested == null && _player == null) {
-      final p = AudioPlayer();
+    if (onToneRequested == null &&
+        _tonePlayer == null) {
+      final player = AudioPlayer();
 
-      await p.setPlayerMode(PlayerMode.lowLatency);
-      await p.setReleaseMode(ReleaseMode.stop);
-      await p.setVolume(0.55);
+      await player.setPlayerMode(
+        PlayerMode.lowLatency,
+      );
 
-      _player = p;
+      await player.setReleaseMode(
+        ReleaseMode.stop,
+      );
+
+      // 先用較溫和的音量測試
+      await player.setVolume(0.55);
+
+      _tonePlayer = player;
     }
 
     if (onSpeechRequested == null) {
-      debugPrint('避障：未連接共用 TTS，語音僅輸出 Log');
+      debugPrint(
+        'ObstacleAlert：尚未接上共用 TTS，'
+      );
     }
   }
 
-  
-  void forgetTracks(Set<int> ids) {
-    if (ids.isEmpty) return;
+  // ====================================
+  // 清除已失效的追蹤 ID
+  // ====================================
 
-    _dingedIds.removeAll(ids);
-    _spokenIds.removeAll(ids);
-
-    for (final group in _spokenGroups) {
-      group.removeAll(ids);
-    }
-    _spokenGroups.removeWhere((g) => g.isEmpty);
-
-    _speechQueue.removeWhere(
-      (job) => _jobIds(job.key).any(ids.contains),
+  void retainTracks(Set<int> activeIds) {
+    _dingedTrackIds.removeWhere(
+      (id) => !activeIds.contains(id),
     );
 
-    if (_lastFastId != null && ids.contains(_lastFastId)) {
-      _lastFastId = null;
-      _lastFastKind = null;
-      _lastFastAt = null;
+    _spokenTrackIds.removeWhere(
+      (id) => !activeIds.contains(id),
+    );
+
+    if (_lastFastTrackId != null &&
+        !activeIds.contains(_lastFastTrackId)) {
+      _lastFastTrackId = null;
+      _lastFastToneKind = null;
+      _lastFastToneAt = null;
     }
   }
 
-  // 舊呼叫端相容；請改由 Decision 的 CLEARED / retired 呼叫 forgetTracks()。
-  void retainTracks(Set<int> ids) {}
+  // ====================================
+  // 接收 Decision 結果
+  // ====================================
 
-  Future<void> handle(ObstacleDecisionResult result) async {
-    final now = _clock.elapsed;
-
-    if (result.warningType == ObstacleWarningType.none) {
-      _speechQueue.clear();
-      _speechTimer?.cancel();
-      _speechTimer = null;
-
-      // 剛送出短音（例如第一階段那一聲）時，先不截斷。
-      if (_lastToneAt != null &&
-          now - _lastToneAt! < ObstacleConfig.toneProtect) {
-        return;
-      }
-
+  Future<void> handle(
+    ObstacleDecisionResult result,
+  ) async {
+    // 沒有有效障礙物
+    if (result.warningType ==
+        ObstacleWarningType.none) {
       await _stopTone();
       return;
     }
 
-    final id = result.trackId;
+    final obstacle = result.obstacle;
+    final trackId = result.trackId;
 
-    if (id == null || result.obstacle == null) {
+    if (obstacle == null || trackId == null) {
       return;
     }
+
+    // =================================
+    // 判斷是否已進入 1.5m
+    // =================================
+
+    final isNear =
+        result.warningType ==
+            ObstacleWarningType.frontDanger ||
+        result.warningType ==
+            ObstacleWarningType.sideCritical;
+
+    // =================================
+    // 是否位於正中
+    // =================================
 
     final isFront =
-        result.warningType == ObstacleWarningType.frontDanger ||
-            result.warningType == ObstacleWarningType.frontWarning;
+        result.direction ==
+            ObstacleDirection.center;
 
-    final urgent =
-        result.warningType == ObstacleWarningType.frontDanger ||
-            result.warningType == ObstacleWarningType.sideCritical;
+    // =================================
+    // 左、中、右聲道
+    // =================================
 
-    final ObstacleToneKind tone;
+    final bool isLeft =
+        result.direction ==
+            ObstacleDirection.left ||
+        result.direction ==
+            ObstacleDirection.leftCenter;
+
+    final bool isRight =
+        result.direction ==
+            ObstacleDirection.right ||
+        result.direction ==
+            ObstacleDirection.rightCenter;
+
+    late final ObstacleToneKind doubleTone;
+    late final ObstacleToneKind fastTone;
 
     if (isFront) {
-      tone = ObstacleToneKind.frontFast;
-    } else if (result.direction == ObstacleDirection.left ||
-        result.direction == ObstacleDirection.leftCenter) {
-      tone = ObstacleToneKind.leftFast;
+      doubleTone = ObstacleToneKind.frontDouble;
+      fastTone = ObstacleToneKind.frontFast;
+    } else if (isLeft) {
+      doubleTone = ObstacleToneKind.leftDouble;
+      fastTone = ObstacleToneKind.leftFast;
+    } else if (isRight) {
+      doubleTone = ObstacleToneKind.rightDouble;
+      fastTone = ObstacleToneKind.rightFast;
     } else {
-      tone = ObstacleToneKind.rightFast;
-    }
-
-    // ========== HOLD ==========
-    // 不播語音。已經緊急者，TTC 失效或短暫漏框時，
-    // 最多延續 holdUrgentBeepMax 的密集短音；
-    // 超過後靜音，但 Decision 仍保留風險狀態（不代表安全）。
-    if (result.isHold) {
-      final age = result.holdAge;
-
-      final reasonAllowed =
-          result.reason == 'brief_missing' ||
-              result.reason == 'ttc_unreliable_hold';
-
-      if (urgent &&
-          reasonAllowed &&
-          age != null &&
-          age <= ObstacleConfig.holdUrgentBeepMax) {
-        _fastBeep(id, tone, now);
-      }
-
       return;
     }
 
-    // ========== 第二階段／側邊短音 ==========
-    if (urgent) {
-      if (_fastBeep(id, tone, now)) {
-        _dingedIds.add(id);
-      }
-    }
+    final priority = isNear ? 2 : 3;
+    final now = DateTime.now();
 
-    // ========== 中央第一階段 ==========
-    else if (isFront) {
-      if (!_dingedIds.contains(id)) {
-        // 成功交給播放器排程才標記已提醒。
-        if (_requestTone(
-          ObstacleToneEvent(
-            kind: ObstacleToneKind.frontFast,
-            priority: 3,
-            wavBytes: _wav(ObstacleToneKind.frontFast),
-          ),
-        )) {
-          _dingedIds.add(id);
-        }
-      }
+    // =================================
+    // 第一階段：第一次進入警示範圍
+    // =================================
 
-      _lastFastId = null;
-      _lastFastKind = null;
-      _lastFastAt = null;
-    }
+    final firstWarning =
+        _dingedTrackIds.add(trackId);
 
-    // 左右側絕不播放 TTS。
-    if (!isFront) return;
-
-    // ========== 群組語音 ==========
-    if (result.genericSpeech && result.groupKey != null) {
-      final ids = _parseIds(result.groupKey!);
-
-      // 群組事件取代成員各自的個別語音。
-      _speechQueue.removeWhere(
-        (job) =>
-            job.key.startsWith('t:') &&
-            _jobIds(job.key).any(ids.contains),
-      );
-
-      final announced = _spokenGroups
-          .where((g) => g.intersection(ids).isNotEmpty)
-          .toList();
-
-      if (announced.isEmpty) {
-        // 取代佇列中重疊的舊群組語音。
-        _speechQueue.removeWhere(
-          (job) =>
-              job.key.startsWith('g:') &&
-              _jobIds(job.key).any(ids.contains),
-        );
-
-        _enqueue(
-          _SpeechJob(
-            'g:${result.groupKey}',
-            '前障礙物',
-            2,
-            now,
-          ),
-        );
-      } else {
-        // 成員增加：納入既有群組，不重播。
-        for (final g in announced) {
-          g.addAll(ids);
-        }
-        _spokenIds.addAll(ids);
-      }
-    } else if (!_spokenIds.contains(id)) {
-      _enqueue(
-        _SpeechJob(
-          't:$id',
-          _speechText(result.obstacle!.stableObjectType),
-          urgent ? 2 : 3,
-          now,
+    if (firstWarning) {
+      _requestTone(
+        ObstacleToneEvent(
+          kind: doubleTone,
+          priority: priority,
+          wavBytes: _soundFor(doubleTone),
         ),
       );
-    }
-  }
 
-  Set<int> _parseIds(String key) {
-    final ids = <int>{};
 
-    for (final part in key.split('|')) {
-      final value = int.tryParse(part);
-      if (value != null) ids.add(value);
-    }
-
-    return ids;
-  }
-
-  // 'g:1|2' 或 't:3' → 成員 ID。
-  Set<int> _jobIds(String jobKey) {
-    if (jobKey.length < 3) return <int>{};
-    return _parseIds(jobKey.substring(2));
-  }
-
-  void _enqueue(_SpeechJob job) {
-    if (!_speechQueue.any((other) => other.key == job.key)) {
-      _speechQueue.add(job);
-    }
-
-    _pumpSpeech();
-  }
-
-  void _pumpSpeech() {
-    if (_speechBusy || _speechQueue.isEmpty) {
-      return;
-    }
-
-    _speechTimer?.cancel();
-    _speechTimer = null;
-
-    final now = _clock.elapsed;
-
-    if (_lastSpeechAt != null &&
-        now - _lastSpeechAt! < ObstacleConfig.speechGap) {
-      final remaining =
-          ObstacleConfig.speechGap - (now - _lastSpeechAt!);
-
-      _speechTimer = Timer(remaining, _pumpSpeech);
-      return;
-    }
-
-    // 過期事件不再播放。
-    _speechQueue.removeWhere(
-      (job) =>
-          now - job.createdAt > ObstacleConfig.speechQueueMaxAge,
-    );
-
-    if (_speechQueue.isEmpty) return;
-
-    // 數字小者優先；同優先序，先建立者先播。
-    _speechQueue.sort((a, b) {
-      final p = a.priority.compareTo(b.priority);
-      return p != 0 ? p : a.createdAt.compareTo(b.createdAt);
-    });
-
-    final job = _speechQueue.removeAt(0);
-
-    _speechBusy = true;
-    _lastSpeechAt = now;
-
-    if (job.key.startsWith('g:')) {
-      final ids = _jobIds(job.key);
-      _spokenGroups.add(ids);
-      _spokenIds.addAll(ids);
-    } else if (job.key.startsWith('t:')) {
-      _spokenIds.addAll(_jobIds(job.key));
-    }
-
-    unawaited(
-      _sendSpeech(job.text, job.priority).whenComplete(() {
-        _speechBusy = false;
-        _pumpSpeech();
-      }),
-    );
-  }
-
-  bool _fastBeep(
-    int id,
-    ObstacleToneKind tone,
-    Duration now,
-  ) {
-    final different = id != _lastFastId || tone != _lastFastKind;
-
-    if (different) {
-      _lastFastId = id;
-      _lastFastKind = tone;
-      _lastFastAt = null;
-    }
-
-    if (_lastFastAt != null &&
-        now - _lastFastAt! < ObstacleConfig.fastBeepEvery) {
-      return false;
-    }
-
-    if (_requestTone(
-      ObstacleToneEvent(
-        kind: tone,
-        priority: 2,
-        wavBytes: _wav(tone),
-      ),
-    )) {
-      _lastFastAt = now;
-      return true;
-    }
-
-    return false;
-  }
-
-  // 回傳 true 代表已交給播放流程。
-  // 播放中時回傳 false，呼叫端不得標記為「已提醒」。
-  bool _requestTone(ObstacleToneEvent event) {
-    final now = _clock.elapsed;
-
-    if (_toneBusy) {
-      final since = _toneBusySince;
-
-      if (since == null ||
-          now - since < ObstacleConfig.toneBusyTimeout) {
-        return false;
+      if (isNear) {
+        _lastFastTrackId = trackId;
+        _lastFastToneKind = fastTone;
+        _lastFastToneAt = now;
       }
     }
 
-    _toneBusy = true;
-    _toneBusySince = now;
-    _toneActive = true;
-    _lastToneAt = now;
+    // =================================
+    // 第二階段：1.5m 持續快速短音
+    // =================================
+
+    else if (isNear) {
+      final isDifferentFastTone =
+          _lastFastTrackId != trackId ||
+          _lastFastToneKind != fastTone;
+
+      if (isDifferentFastTone) {
+        _lastFastTrackId = trackId;
+        _lastFastToneKind = fastTone;
+        _lastFastToneAt = null;
+      }
+
+      final intervalPassed =
+          _lastFastToneAt == null ||
+          now.difference(_lastFastToneAt!) >=
+              _fastInterval;
+
+      if (intervalPassed) {
+        _lastFastToneAt = now;
+
+        _requestTone(
+          ObstacleToneEvent(
+            kind: fastTone,
+            priority: 2,
+            wavBytes: _soundFor(fastTone),
+          ),
+        );
+      }
+    }
+
+    // =================================
+    // 從 1.5m 回到 2m
+    // =================================
+
+    else {
+      _lastFastTrackId = null;
+      _lastFastToneKind = null;
+      _lastFastToneAt = null;
+    }
+
+    // =================================
+    // 左右兩側不播放 TTS
+    // =================================
+
+    if (!isFront) {
+      return;
+    }
+
+    // =================================
+    // 正中首次 TTS
+    //
+    // 同一個 trackId 只說一次。
+    // =================================
+
+    if (!_spokenTrackIds.add(trackId)) {
+      return;
+    }
+
+    final message = _getSpeechMessage(
+      obstacle.stableObjectType,
+    );
+
+    unawaited(
+      _sendSpeech(
+        message,
+        priority,
+      ),
+    );
+  }
+
+  // ====================================
+  // 執行短音
+  // ====================================
+
+  void _requestTone(
+    ObstacleToneEvent event,
+  ) {
+    if (_toneBusy) {
+      return;
+    }
+
+    _hasTone = true;
 
     final epoch = _toneEpoch;
-    final token = ++_toneToken;
+
+    _toneBusy = true;
 
     unawaited(
       _playTone(event, epoch).whenComplete(() {
-        if (token == _toneToken) {
-          _toneBusy = false;
-          _toneBusySince = null;
-        }
+        _toneBusy = false;
       }),
     );
-
-    return true;
   }
 
   Future<void> _playTone(
@@ -430,36 +346,60 @@ class ObstacleAlert {
     int epoch,
   ) async {
     try {
-      if (epoch != _toneEpoch) return;
+      if (epoch != _toneEpoch) {
+        return;
+      }
 
+      // 優先交給整合端的共用音訊服務
       if (onToneRequested != null) {
         await onToneRequested!(event);
-      } else if (_player != null && event.wavBytes != null) {
-        await _player!.stop();
-
-        if (epoch != _toneEpoch) return;
-
-        await _player!.play(
-          BytesSource(
-            event.wavBytes!,
-            mimeType: 'audio/wav',
-          ),
-        );
+        return;
       }
-    } catch (e) {
-      debugPrint('避障短音失敗：$e');
+
+      // 尚未整合共用提示音時，
+      // 使用 audioplayers 備援播放
+      final player = _tonePlayer;
+
+      if (player == null ||
+          event.wavBytes == null) {
+        return;
+      }
+
+      await player.stop();
+
+      if (epoch != _toneEpoch) {
+        return;
+      }
+
+      await player.play(
+        BytesSource(
+          event.wavBytes!,
+          mimeType: 'audio/wav',
+        ),
+      );
+    } catch (error) {
+      debugPrint(
+        '避障提示音播放失敗：$error',
+      );
     }
   }
 
-  Future<void> _stopTone() async {
-    if (!_toneActive) return;
+  // ====================================
+  // 停止提示音
+  // ====================================
 
-    _toneActive = false;
+  Future<void> _stopTone() async {
+    if (!_hasTone) {
+      return;
+    }
+
+    _hasTone = false;
+
     _toneEpoch++;
 
-    _lastFastId = null;
-    _lastFastKind = null;
-    _lastFastAt = null;
+    _lastFastTrackId = null;
+    _lastFastToneKind = null;
+    _lastFastToneAt = null;
 
     try {
       if (onToneRequested != null) {
@@ -470,164 +410,309 @@ class ObstacleAlert {
           ),
         );
       } else {
-        await _player?.stop();
+        await _tonePlayer?.stop();
       }
-    } catch (e) {
-      debugPrint('停止短音失敗：$e');
+    } catch (error) {
+      debugPrint(
+        '停止避障提示音失敗：$error',
+      );
     }
   }
 
+  // ====================================
+  // TTS 交由 AudioPriorityService
+  // ====================================
+
   Future<void> _sendSpeech(
-    String message,
+    String text,
     int priority,
   ) async {
     try {
-      if (onSpeechRequested != null) {
-        await onSpeechRequested!(message, priority);
-      } else {
-        debugPrint('TTS 預計播報（優先 $priority）：$message');
+      if (onSpeechRequested == null) {
+        debugPrint(
+          '預計播報 TTS：'
+          'priority=$priority，$text',
+        );
+        return;
       }
-    } catch (e) {
-      debugPrint('TTS 失敗：$e');
+
+      await onSpeechRequested!(
+        text,
+        priority,
+      );
+    } catch (error) {
+      debugPrint(
+        '共用 TTS 播報失敗：$error',
+      );
     }
   }
 
+  // ====================================
+  // 攝影機異常播報
+  // ====================================
+
   Future<void> announceCameraFailure() async {
     await _sendSpeech(
-      '攝影機連線異常，避障功能暫時無法使用。',
+      '攝影機連線異常，'
+      '避障功能暫時無法使用。',
       2,
     );
   }
 
-  String _speechText(String? type) {
-    // 類別不穩定
-    switch (type == null
-        ? null
-        : ObstacleConfig.normalizeKind(type)) {
+  // ====================================
+  // 取得中文語音內容
+  // ====================================
+
+  String _getSpeechMessage(
+    String? objectType,
+  ) {
+    switch (objectType?.trim().toLowerCase()) {
       case 'pole':
-        return '前桿子';
+        return '前電線桿';
+
       case 'transformer box':
         return '前變電箱';
+
       case 'ground billboard':
-        return '前廣告牌';
+        return '前廣告看板';
+
       case 'rear overhang':
-        return '前貨車車尾';
+        return '前車尾突出物';
+
       default:
         return '前障礙物';
     }
   }
 
-  Uint8List _wav(ObstacleToneKind kind) {
-    return _sounds.putIfAbsent(kind, () => _stereoWav(kind));
+  // ====================================
+  // 取得或產生短音
+  // ====================================
+
+  Uint8List _soundFor(
+    ObstacleToneKind kind,
+  ) {
+    return _soundCache.putIfAbsent(
+      kind,
+      () => _generateStereoWav(kind),
+    );
   }
 
-  // ========== 產生雙聲道 WAV ==========
-  Uint8List _stereoWav(ObstacleToneKind kind) {
-    const sampleRate = 22050;
-    const channels = 2;
+  // ====================================
+  // 產生柔和的立體聲「叮」聲
+  //
+  // 2m：兩聲，一組 WAV
+  // 1.5m：單聲，每 0.6 秒觸發
+  // ====================================
 
-    const dingDuration = 0.13;
-    const secondDingStart = 0.25;
+  Uint8List _generateStereoWav(
+    ObstacleToneKind kind,
+  ) {
+    const int sampleRate = 22050;
+    const int channels = 2;
+    const int bitsPerSample = 16;
 
-    final isDouble = kind == ObstacleToneKind.frontDouble ||
+    // 每個叮聲約 0.13 秒
+    const double dingDuration = 0.13;
+
+    // 兩聲開始時間相隔 0.25 秒
+    const double secondDingStart = 0.25;
+
+    final bool isDouble =
+        kind == ObstacleToneKind.frontDouble ||
         kind == ObstacleToneKind.leftDouble ||
         kind == ObstacleToneKind.rightDouble;
 
-    final front = kind == ObstacleToneKind.frontDouble ||
+    final bool isFront =
+        kind == ObstacleToneKind.frontDouble ||
         kind == ObstacleToneKind.frontFast;
 
-    final left = front ||
+    final bool isLeft =
         kind == ObstacleToneKind.leftDouble ||
         kind == ObstacleToneKind.leftFast;
 
-    final right = front ||
+    final bool isRight =
         kind == ObstacleToneKind.rightDouble ||
         kind == ObstacleToneKind.rightFast;
 
-    final duration =
-        isDouble ? secondDingStart + dingDuration : dingDuration;
+    final bool leftEnabled = isFront || isLeft;
+    final bool rightEnabled = isFront || isRight;
 
-    final count = (sampleRate * duration).round();
-    final dataSize = count * channels * 2;
+    final totalDuration = isDouble
+        ? secondDingStart + dingDuration
+        : dingDuration;
+
+    final sampleCount =
+        (sampleRate * totalDuration).round();
+
+    final dataSize =
+        sampleCount * channels * 2;
 
     final wav = ByteData(44 + dataSize);
 
-    void write(int offset, String value) {
-      for (var i = 0; i < value.length; i++) {
-        wav.setUint8(offset + i, value.codeUnitAt(i));
+    void writeText(int offset, String value) {
+      for (int i = 0; i < value.length; i++) {
+        wav.setUint8(
+          offset + i,
+          value.codeUnitAt(i),
+        );
       }
     }
 
-    write(0, 'RIFF');
-    wav.setUint32(4, 36 + dataSize, Endian.little);
-    write(8, 'WAVE');
-    write(12, 'fmt ');
+    // WAV header
+    writeText(0, 'RIFF');
+
+    wav.setUint32(
+      4,
+      36 + dataSize,
+      Endian.little,
+    );
+
+    writeText(8, 'WAVE');
+    writeText(12, 'fmt ');
+
     wav.setUint32(16, 16, Endian.little);
     wav.setUint16(20, 1, Endian.little);
-    wav.setUint16(22, 2, Endian.little);
-    wav.setUint32(24, sampleRate, Endian.little);
-    wav.setUint32(28, sampleRate * 4, Endian.little);
-    wav.setUint16(32, 4, Endian.little);
-    wav.setUint16(34, 16, Endian.little);
-    write(36, 'data');
-    wav.setUint32(40, dataSize, Endian.little);
+    wav.setUint16(22, channels, Endian.little);
 
-    for (var i = 0; i < count; i++) {
-      final t = i / sampleRate;
+    wav.setUint32(
+      24,
+      sampleRate,
+      Endian.little,
+    );
 
-      final local =
-          isDouble && t >= secondDingStart ? t - secondDingStart : t;
+    wav.setUint32(
+      28,
+      sampleRate * channels * 2,
+      Endian.little,
+    );
 
-      var signal = 0.0;
+    wav.setUint16(
+      32,
+      channels * 2,
+      Endian.little,
+    );
 
-      if (local >= 0 && local < dingDuration) {
-        final fadeIn = (local / 0.008).clamp(0.0, 1.0).toDouble();
+    wav.setUint16(
+      34,
+      bitsPerSample,
+      Endian.little,
+    );
 
-        final fadeOut =
-            ((dingDuration - local) / 0.015)
+    writeText(36, 'data');
+
+    wav.setUint32(
+      40,
+      dataSize,
+      Endian.little,
+    );
+
+    // 同一個柔和音色，
+    const double frequency = 620.0;
+
+    for (int i = 0; i < sampleCount; i++) {
+      final double time = i / sampleRate;
+
+      // 兩聲各自有自己的起音和衰減
+      double localTime = time;
+
+      if (isDouble && time >= secondDingStart) {
+        localTime = time - secondDingStart;
+      }
+
+      double signal = 0;
+
+      if (localTime >= 0 &&
+          localTime < dingDuration) {
+        // 柔和的淡入
+        final fadeIn =
+            (localTime / 0.008)
                 .clamp(0.0, 1.0)
                 .toDouble();
 
-        signal = (0.85 * math.sin(2 * math.pi * 620 * local) +
-                0.15 * math.sin(2 * math.pi * 930 * local)) *
-            fadeIn *
-            fadeOut *
-            math.exp(-19 * local) *
+        // 模擬鈴聲逐漸衰減
+        final decay =
+            math.exp(-localTime * 19.0);
+
+        // 結尾淡出，避免爆音
+        final fadeOut =
+            ((dingDuration - localTime) / 0.015)
+                .clamp(0.0, 1.0)
+                .toDouble();
+
+        final envelope =
+            fadeIn * decay * fadeOut;
+
+        final fundamental = math.sin(
+          2 * math.pi * frequency * localTime,
+        );
+
+        final harmonic = math.sin(
+          2 * math.pi * frequency * 1.5 * localTime,
+        );
+
+        signal =
+            (fundamental * 0.85 +
+             harmonic * 0.15) *
+            envelope *
             0.25;
       }
 
-      final value = (signal * 32767).round();
+      final sample =
+          (signal * 32767).round();
 
-      wav.setInt16(44 + 4 * i, left ? value : 0, Endian.little);
-      wav.setInt16(46 + 4 * i, right ? value : 0, Endian.little);
+      final leftSample =
+          leftEnabled ? sample : 0;
+
+      final rightSample =
+          rightEnabled ? sample : 0;
+
+      final offset = 44 + i * 4;
+
+      wav.setInt16(
+        offset,
+        leftSample,
+        Endian.little,
+      );
+
+      wav.setInt16(
+        offset + 2,
+        rightSample,
+        Endian.little,
+      );
     }
 
     return wav.buffer.asUint8List();
   }
 
+  // ====================================
+  // 重設警示
+  // ====================================
+
   Future<void> reset() async {
-    _speechTimer?.cancel();
-    _speechTimer = null;
-
-    _speechQueue.clear();
-    _dingedIds.clear();
-    _spokenIds.clear();
-    _spokenGroups.clear();
-
-    _lastSpeechAt = null;
-    _lastToneAt = null;
-    _toneBusy = false;
-    _toneBusySince = null;
-
     await _stopTone();
+
+    _dingedTrackIds.clear();
+    _spokenTrackIds.clear();
+
+    _lastFastTrackId = null;
+    _lastFastToneKind = null;
+    _lastFastToneAt = null;
   }
+
+  // ====================================
+  // 停止避障服務
+  // ====================================
 
   Future<void> stop() async {
     await reset();
 
-    final p = _player;
-    _player = null;
+    final player = _tonePlayer;
+    _tonePlayer = null;
 
-    await p?.dispose();
+    if (player != null) {
+      await player.dispose();
+    }
+
+    // 不關閉全 App 共用 AudioPriorityService。
   }
 }
