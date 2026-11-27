@@ -1,11 +1,11 @@
 import 'dart:math' as math;
+import 'dart:ui';
 
 import '../models/obstacle_detection_result.dart';
+import 'obstacle_config.dart';
+import 'obstacle_ttc_estimator.dart';
 
-// ====================================
-// 五個方向區域
-// ====================================
-
+// 保留舊列舉值，避免整合端 switch 編譯失敗。
 enum ObstacleDirection {
   left,
   leftCenter,
@@ -14,52 +14,54 @@ enum ObstacleDirection {
   right,
 }
 
-// ====================================
-// 警示階段
-// ====================================
-
 enum ObstacleWarningType {
   none,
-
-  frontWarning, // 正中約 2m
-  frontDanger,  // 正中約 1.5m
-
-  sideDanger,   // 左右約 2m
-  sideCritical, // 左右約 1.5m
+  frontWarning,
+  frontDanger,
+  sideDanger,
+  sideCritical,
 }
 
-// ====================================
-// 每個類別自己的框比例門檻
-// ====================================
-
-class BoxDistanceThreshold {
-  final double at2m;
-  final double at1_5m;
-
-  const BoxDistanceThreshold({
-    required this.at2m,
-    required this.at1_5m,
-  });
+enum ObstacleRiskState {
+  active,
+  hold,
+  cleared,
 }
-
-// ====================================
-// 最後的警示判斷結果
-// ====================================
 
 class ObstacleDecisionResult {
-  final ObstacleDetectionResult? obstacle;
-  final ObstacleDirection? direction;
-  final ObstacleWarningType warningType;
-  final double closeness;
-  final int? trackId;
-
   const ObstacleDecisionResult({
     required this.obstacle,
     required this.direction,
     required this.warningType,
     required this.closeness,
     this.trackId,
+    this.ttcSeconds,
+    this.riskState = ObstacleRiskState.active,
+    this.genericSpeech = false,
+    this.groupKey,
+    this.holdAge,
+    this.reason = '',
   });
+
+  final ObstacleDetectionResult? obstacle;
+  final ObstacleDirection? direction;
+  final ObstacleWarningType warningType;
+
+  // 目前代表中央覆蓋比例，不代表公尺。
+  final double closeness;
+
+  final int? trackId;
+  final double? ttcSeconds;
+  final ObstacleRiskState riskState;
+  final bool genericSpeech;
+  final String? groupKey;
+
+  // HOLD 已持續多久
+  final Duration? holdAge;
+
+  final String reason;
+
+  bool get isHold => riskState == ObstacleRiskState.hold;
 
   factory ObstacleDecisionResult.none() {
     return const ObstacleDecisionResult(
@@ -67,307 +69,459 @@ class ObstacleDecisionResult {
       direction: null,
       warningType: ObstacleWarningType.none,
       closeness: 0,
+      riskState: ObstacleRiskState.cleared,
     );
   }
 }
 
+class _RiskMemory {
+  ObstacleWarningType level = ObstacleWarningType.none;
+
+  ObstacleDirection direction = ObstacleDirection.center;
+
+  ObstacleDetectionResult? lastDetection;
+
+  Duration? lastSeen;
+  Duration? outsideSince;
+  Duration? urgentReleaseSince;
+  Duration? firstReleaseSince;
+  Duration? sideReleaseSince;
+  Duration? holdSince;
+
+  // 側邊 TTC 失效的獨立計時
+  Duration? sideHoldSince;
+
+  int overlapHits = 0;
+  double coverage = 0;
+}
+
 class ObstacleDecision {
-  ObstacleDecision({
-    Map<String, BoxDistanceThreshold>?
-        calibratedThresholds,
-  }) : _thresholds = {
-          ..._temporaryThresholds,
-          ...?calibratedThresholds,
-        } {
-    for (final entry in _thresholds.entries) {
-      final t = entry.value;
+  final Stopwatch _clock = Stopwatch()..start();
 
-      if (!t.at2m.isFinite ||
-          !t.at1_5m.isFinite ||
-          t.at2m <= 0 ||
-          t.at1_5m <= t.at2m ||
-          t.at1_5m > 1) {
-        throw ArgumentError(
-          '框比例門檻設定錯誤：${entry.key}',
-        );
-      }
-    }
-  }
+  final Map<int, _RiskMemory> _memory = {};
 
-  // ====================================
-  // 暫定比例：不是實測距離
-  //
-  // 之後實測完成，主要修改這裡。
-  // ====================================
+  // 真正離開路徑，重新進入可再播
+  final Set<int> clearedTrackIds = {};
 
-  static const Map<String, BoxDistanceThreshold>
-      _temporaryThresholds = {
-    'ground billboard': BoxDistanceThreshold(
-      at2m: 0.12,
-      at1_5m: 0.22,
-    ),
-
-    'transformer box': BoxDistanceThreshold(
-      at2m: 0.12,
-      at1_5m: 0.20,
-    ),
-
-    'rear overhang': BoxDistanceThreshold(
-      at2m: 0.12,
-      at1_5m: 0.22,
-    ),
-
-    'pole': BoxDistanceThreshold(
-      at2m: 0.32,
-      at1_5m: 0.50,
-    ),
-  };
-
-  // ====================================
-  // 各類別信心值
-  //
-  // V4 模型換上後需要重新評估。
-  // ====================================
-
-  static const Map<String, double> _minConfidence = {
-    'ground billboard': 0.55,
-    'transformer box': 0.55,
-    'rear overhang': 0.50,
-    'pole': 0.45,
-  };
-
-  final Map<String, BoxDistanceThreshold> _thresholds;
-
-  // 記住哪些追蹤物件已經進入 1.5m 階段
-  final Map<int, bool> _wasNear = {};
-
-  // 1.5m 門檻的防跳動比例
-  static const double _nearHysteresis = 0.02;
-
-  // ====================================
-  // 清除已經消失的追蹤 ID
-  // ====================================
-
-  void retainTracks(Set<int> activeIds) {
-    _wasNear.removeWhere(
-      (id, _) => !activeIds.contains(id),
-    );
-  }
-
-  void clear() {
-    _wasNear.clear();
-  }
-
-  // ====================================
-  // 分析所有障礙物
-  // ====================================
+  // 逾時回收
+  final Set<int> retiredTrackIds = {};
 
   ObstacleDecisionResult analyze(
     List<ObstacleDetectionResult> detections,
-  ) {
+    Map<int, ObstacleTtcEstimate> ttcById, {
+    Duration? timestamp,
+  }) {
+    final now = timestamp ?? _clock.elapsed;
+
+    clearedTrackIds.clear();
+    retiredTrackIds.clear();
+
     final candidates = <ObstacleDecisionResult>[];
+    final seen = <int>{};
 
-    for (final detection in detections) {
-      // 至少三次有效追蹤
-      if (detection.trackId == null ||
-          detection.trackHits < 3) {
+    for (final d in detections) {
+      final id = d.trackId;
+
+      if (id == null ||
+          d.box.width <= 0 ||
+          d.box.height <= 0) {
         continue;
       }
 
-      // 以 Tracker 穩定後的類別為主
-      final kind = (
-        detection.stableObjectType ??
-        detection.objectType
-      ).trim().toLowerCase();
+      seen.add(id);
 
-      final threshold = _thresholds[kind];
-      final minConfidence = _minConfidence[kind];
+      final m = _memory.putIfAbsent(id, _RiskMemory.new);
 
-      if (threshold == null || minConfidence == null) {
-        continue;
+      // 漏框後，中央重疊次數重新累積。
+      if (m.lastSeen != null &&
+          now - m.lastSeen! >
+              ObstacleConfig.missingAudioHold) {
+        m.overlapHits = 0;
       }
 
-      // 依類別過濾低信心偵測
-      if (detection.confidence < minConfidence) {
-        continue;
-      }
+      m.lastSeen = now;
+      m.lastDetection = d;
 
-      final box = detection.box;
+      final old = m.level;
+      final box = d.box;
 
-      if (box.width <= 0 || box.height <= 0) {
-        continue;
-      }
+      final centerX = box.width >=
+                  ObstacleConfig.largeBoxReferenceWidth &&
+              d.reliableCenterX != null
+          ? d.reliableCenterX!
+          : box.center.dx;
 
-      // 極端滿版、低信心且尚未充分確認的框
-      // 暫時視為可疑誤報。
-      //
-      // 不能把所有 90% 以上的大框都刪掉，
-      // 因為真正靠近的障礙物也可能很大。
-      if (box.width >= 0.98 &&
-          box.height >= 0.98 &&
-          detection.confidence < 0.60 &&
-          detection.trackHits < 5) {
-        continue;
-      }
+      final direction =
+          _direction(centerX.clamp(0.0, 1.0).toDouble());
 
-      // =================================
-      // 五區方向
-      // =================================
-
-      double centerX = box.center.dx;
-
-      // 大框可能因裁切而使框中心偏移。
-      // 如果 Tracker 有近期較小框的位置，
-      // 可暫時作為方向參考。
-      if (box.width >= 0.85 &&
-          detection.reliableCenterX != null) {
-        centerX = detection.reliableCenterX!;
-      }
-
-      centerX = centerX.clamp(0.0, 1.0).toDouble();
-
-      final direction = _getDirection(centerX);
-
-      // =================================
-      // 距離比例
-      // =================================
-
-      // pole 使用框高；
-      // 其餘三類使用框寬。
-      final closeness = (
-        kind == 'pole'
-            ? box.height
-            : box.width
-      ).clamp(0.0, 1.0).toDouble();
-
-      final id = detection.trackId!;
-
-      // 未達約 2m 門檻就不發警示
-      if (closeness < threshold.at2m) {
-        _wasNear[id] = false;
-        continue;
-      }
-
-      // =================================
-      // 1.5m 防跳動
-      // =================================
-
-      final wasNear = _wasNear[id] ?? false;
-
-      // 已經進入近距階段後，
-      // 允許框比例稍微下降，
-      // 避免警示快速、慢速反覆切換。
-      final releaseThreshold = math.max(
-        threshold.at2m,
-        threshold.at1_5m - _nearHysteresis,
+      // 物體框與中央通行區域的水平重疊。
+      final overlap = math.max(
+        0.0,
+        math.min(box.right, ObstacleConfig.centralRight) -
+            math.max(box.left, ObstacleConfig.centralLeft),
       );
 
-      final isNear =
-          closeness >= threshold.at1_5m ||
-          (wasNear && closeness >= releaseThreshold);
+      final objectOverlap = overlap / box.width;
 
-      _wasNear[id] = isNear;
+      m.coverage = (overlap /
+              (ObstacleConfig.centralRight -
+                  ObstacleConfig.centralLeft))
+          .clamp(0.0, 1.0)
+          .toDouble();
 
-      // =================================
-      // 正中、左側、右側
-      // =================================
-
-      final ObstacleWarningType warningType;
-
-      if (direction == ObstacleDirection.center) {
-        warningType = isNear
-            ? ObstacleWarningType.frontDanger
-            : ObstacleWarningType.frontWarning;
+      if (objectOverlap >= ObstacleConfig.centralOverlapRatio) {
+        m.overlapHits++;
       } else {
-        // 最左、偏左、偏右、最右
-        // 現在全部都會警示。
-        warningType = isNear
-            ? ObstacleWarningType.sideCritical
-            : ObstacleWarningType.sideDanger;
+        m.overlapHits = 0;
       }
 
-      candidates.add(
-        ObstacleDecisionResult(
-          obstacle: detection,
-          direction: direction,
-          warningType: warningType,
-          closeness: closeness,
-          trackId: id,
-        ),
-      );
+      final inCenter =
+          direction == ObstacleDirection.center ||
+              m.overlapHits >= ObstacleConfig.centralOverlapHits;
+
+      if (inCenter) {
+        m.outsideSince = null;
+      } else {
+        m.outsideSince ??= now;
+      }
+
+      final kind = ObstacleConfig.normalizeKind(d.objectType);
+
+      final validDetection =
+          d.trackHits >= ObstacleConfig.minTrackHits &&
+              d.confidence >= ObstacleConfig.minConfidence(kind);
+
+      final estimate = ttcById[id];
+
+      final ttc = validDetection ? estimate?.seconds : null;
+
+      // 側邊 TTC 恢復可靠，側邊 HOLD 計時才重設。
+      if (ttc != null) {
+        m.sideHoldSince = null;
+      }
+
+      var level = ObstacleWarningType.none;
+      var hold = false;
+      var reason = 'observing';
+
+      // ========== 中央警示 ==========
+      if (inCenter) {
+        m.sideHoldSince = null;
+
+        if (ttc != null) {
+          // 第二階段：TTC <= 2 秒。
+          // 已進入第二階段時，TTC 回升到 2.8 秒後需持續 700ms 才降級。
+          if (ttc <= ObstacleConfig.urgentTtc ||
+              (old == ObstacleWarningType.frontDanger &&
+                  ttc < ObstacleConfig.urgentReleaseTtc)) {
+            level = ObstacleWarningType.frontDanger;
+            m.urgentReleaseSince = null;
+            reason = 'front_urgent';
+          } else if (old == ObstacleWarningType.frontDanger) {
+            m.urgentReleaseSince ??= now;
+
+            if (now - m.urgentReleaseSince! <
+                ObstacleConfig.releaseConfirm) {
+              level = ObstacleWarningType.frontDanger;
+              reason = 'urgent_downgrade_pending';
+            }
+          }
+
+          // 第一階段：TTC <= 3.5 秒（遲滯 4.5 秒）。
+          if (level == ObstacleWarningType.none) {
+            if (ttc <= ObstacleConfig.firstTtc ||
+                (_isFront(old) &&
+                    ttc < ObstacleConfig.firstReleaseTtc)) {
+              level = ObstacleWarningType.frontWarning;
+              m.firstReleaseSince = null;
+              reason = 'front_warning';
+            } else if (_isFront(old)) {
+              m.firstReleaseSince ??= now;
+
+              if (now - m.firstReleaseSince! <
+                  ObstacleConfig.releaseConfirm) {
+                level = ObstacleWarningType.frontWarning;
+                reason = 'front_release_pending';
+              }
+            }
+          }
+        } else if (_isFront(old)) {
+          // TTC 失效：保留既有風險狀態，不重播語音。
+          // 是否繼續發出緊急短音由 Alert 依 holdAge 判斷。
+          level = old;
+          hold = true;
+          reason = 'ttc_unreliable_hold';
+
+          m.urgentReleaseSince = null;
+          m.firstReleaseSince = null;
+        }
+      }
+
+      // ========== 離開中央確認 ==========
+      else if (_isFront(old) &&
+          m.outsideSince != null &&
+          now - m.outsideSince! < ObstacleConfig.outsideConfirm) {
+        level = old;
+        hold = true;
+        reason = 'outside_pending';
+      }
+
+      // ========== 左右側短音 ==========
+      else if (_nearSideBoundary(box, centerX) &&
+          validDetection &&
+          ttc != null) {
+        if (ttc <= ObstacleConfig.sideTtc ||
+            (old == ObstacleWarningType.sideCritical &&
+                ttc < ObstacleConfig.sideReleaseTtc)) {
+          level = ObstacleWarningType.sideCritical;
+          m.sideReleaseSince = null;
+          reason = 'side_beep';
+        } else if (old == ObstacleWarningType.sideCritical) {
+          m.sideReleaseSince ??= now;
+
+          if (now - m.sideReleaseSince! <
+              ObstacleConfig.releaseConfirm) {
+            level = ObstacleWarningType.sideCritical;
+            reason = 'side_release_pending';
+          }
+        }
+      }
+
+      // ========== 側邊 TTC 失效：獨立計時 ==========
+      else if (old == ObstacleWarningType.sideCritical &&
+          ttc == null) {
+        m.sideHoldSince ??= now;
+
+        if (now - m.sideHoldSince! < ObstacleConfig.sideHoldMax) {
+          level = old;
+          hold = true;
+          reason = 'side_unreliable_hold';
+        }
+      }
+
+      // HOLD 累計計時：第一次進入時記錄，之後不重設。
+      if (hold) {
+        m.holdSince ??= now;
+      } else {
+        m.holdSince = null;
+      }
+
+      // 警示階段歸零不等於 CLEARED。
+      // CLEARED 需要：離開中央 >= 1 秒，且有不再接近的證據。
+      final outsideLongEnough = m.outsideSince != null &&
+          now - m.outsideSince! >= ObstacleConfig.outsideConfirm;
+
+      final nonApproachingEvidence =
+          estimate?.reason == 'not_approaching' ||
+              (ttc != null &&
+                  ttc >= ObstacleConfig.firstReleaseTtc);
+
+      if (outsideLongEnough &&
+          nonApproachingEvidence &&
+          level == ObstacleWarningType.none) {
+        clearedTrackIds.add(id);
+      }
+
+      m.level = level;
+
+      m.direction =
+          _isFront(level) ? ObstacleDirection.center : direction;
+
+      if (level != ObstacleWarningType.none) {
+        candidates.add(
+          ObstacleDecisionResult(
+            obstacle: d,
+            direction: m.direction,
+            warningType: level,
+            closeness: m.coverage,
+            trackId: id,
+            ttcSeconds: ttc,
+            riskState: hold
+                ? ObstacleRiskState.hold
+                : ObstacleRiskState.active,
+            holdAge: hold ? now - m.holdSince! : null,
+            reason: reason,
+          ),
+        );
+      }
     }
+
+    // ========== 短暫漏框 ==========
+    // 保留危險狀態，不把舊 TTC 當新資料。
+    for (final entry in _memory.entries) {
+      if (seen.contains(entry.key)) continue;
+
+      final m = entry.value;
+      m.overlapHits = 0;
+
+      if (m.lastSeen == null ||
+          m.lastDetection == null ||
+          m.level == ObstacleWarningType.none) {
+        continue;
+      }
+
+      if (now - m.lastSeen! <= ObstacleConfig.missingAudioHold) {
+        // 若之前沒有 HOLD，從最後一次看到的時間開始累計。
+        m.holdSince ??= m.lastSeen;
+
+        candidates.add(
+          ObstacleDecisionResult(
+            obstacle: m.lastDetection,
+            direction: m.direction,
+            warningType: m.level,
+            closeness: m.coverage,
+            trackId: entry.key,
+            riskState: ObstacleRiskState.hold,
+            holdAge: now - m.holdSince!,
+            reason: 'brief_missing',
+          ),
+        );
+      }
+    }
+
+    // ========== 回收過期記憶（7 秒） ==========
+    // 回收不代表前方安全，只代表允許該 ID 日後重新播報。
+    _memory.removeWhere((id, m) {
+      final expired = m.lastSeen != null &&
+          now - m.lastSeen! > ObstacleConfig.staleTrackCleanup;
+
+      if (expired) {
+        retiredTrackIds.add(id);
+      }
+
+      return expired;
+    });
 
     if (candidates.isEmpty) {
       return ObstacleDecisionResult.none();
     }
 
-    // =================================
-    // 多障礙物排序
-    //
-    // 優先：近距正中 > 近距側邊 >
-    //       2m 正中 > 2m 側邊
-    // =================================
+    // ========== 多物體優先順序 ==========
+    // ACTIVE 優先，HOLD 只在沒有 ACTIVE 時才輸出。
+    final active = candidates.where((c) => !c.isHold).toList();
 
-    candidates.sort((a, b) {
-      final riskComparison =
-          _riskLevel(b.warningType).compareTo(
-        _riskLevel(a.warningType),
+    final pool = active.isNotEmpty ? active : candidates;
+
+    // 中央第二階段 > 中央第一階段 > 左右側
+    final maxPriority = pool
+        .map((c) => _priority(c.warningType))
+        .reduce((a, b) => a > b ? a : b);
+
+    final sameStage = pool
+        .where((c) => _priority(c.warningType) == maxPriority)
+        .toList();
+
+    final knownTtc =
+        sameStage.where((c) => c.ttcSeconds != null).toList();
+
+    ObstacleDecisionResult best;
+
+    if (knownTtc.isEmpty) {
+      best = sameStage.reduce(
+        (a, b) => a.closeness >= b.closeness ? a : b,
       );
+    } else {
+      final smallest = knownTtc
+          .map((c) => c.ttcSeconds!)
+          .reduce((a, b) => a < b ? a : b);
 
-      if (riskComparison != 0) {
-        return riskComparison;
+      // 先找 TTC 最小者，再看和它相差不超過 0.3 秒的，
+      // 在這一組中比較中央覆蓋程度。
+      final tied = knownTtc
+          .where((c) =>
+              c.ttcSeconds! - smallest <=
+              ObstacleConfig.ttcTieSeconds)
+          .toList();
+
+      best = tied.reduce(
+        (a, b) => a.closeness >= b.closeness ? a : b,
+      );
+    }
+
+    // ========== 多個中央高風險障礙物 ==========
+    // 只計算 ACTIVE、TTC 可靠且 <= 3.5 秒，TTC 彼此接近者。
+    if (!best.isHold &&
+        _isFront(best.warningType) &&
+        best.ttcSeconds != null) {
+      final peers = active
+          .where((c) =>
+              _isFront(c.warningType) &&
+              c.ttcSeconds != null &&
+              c.ttcSeconds! <= ObstacleConfig.firstTtc &&
+              (c.ttcSeconds! - best.ttcSeconds!).abs() <=
+                  ObstacleConfig.multiObjectTtcGap)
+          .toList();
+
+      if (peers.length >= 2 &&
+          peers.any((c) => c.trackId == best.trackId)) {
+        final ids = peers.map((c) => c.trackId!).toList()
+          ..sort();
+
+        return ObstacleDecisionResult(
+          obstacle: best.obstacle,
+          direction: best.direction,
+          warningType: best.warningType,
+          closeness: best.closeness,
+          trackId: best.trackId,
+          ttcSeconds: best.ttcSeconds,
+          riskState: best.riskState,
+          genericSpeech: true,
+          groupKey: ids.join('|'),
+          reason: 'multiple_central_risks',
+        );
       }
+    }
 
-      return b.closeness.compareTo(a.closeness);
-    });
-
-    return candidates.first;
+    return best;
   }
 
-  // ====================================
-  // 五區位置
-  // ====================================
-
-  ObstacleDirection _getDirection(double x) {
-    if (x < 0.20) {
-      return ObstacleDirection.left;
-    }
-
-    if (x < 0.30) {
-      return ObstacleDirection.leftCenter;
-    }
-
-    if (x <= 0.70) {
-      return ObstacleDirection.center;
-    }
-
-    if (x <= 0.80) {
-      return ObstacleDirection.rightCenter;
-    }
-
-    return ObstacleDirection.right;
+  static bool _isFront(ObstacleWarningType type) {
+    return type == ObstacleWarningType.frontWarning ||
+        type == ObstacleWarningType.frontDanger;
   }
 
-  // ====================================
-  // 危險等級排序
-  // ====================================
-
-  int _riskLevel(ObstacleWarningType type) {
+  static int _priority(ObstacleWarningType type) {
     switch (type) {
       case ObstacleWarningType.frontDanger:
         return 4;
-
-      case ObstacleWarningType.sideCritical:
-        return 3;
-
       case ObstacleWarningType.frontWarning:
+        return 3;
+      case ObstacleWarningType.sideCritical:
         return 2;
-
       case ObstacleWarningType.sideDanger:
         return 1;
-
       case ObstacleWarningType.none:
         return 0;
     }
+  }
+
+  static ObstacleDirection _direction(double x) {
+    if (x < 0.20) return ObstacleDirection.left;
+    if (x < 0.30) return ObstacleDirection.leftCenter;
+    if (x <= 0.70) return ObstacleDirection.center;
+    if (x <= 0.80) return ObstacleDirection.rightCenter;
+    return ObstacleDirection.right;
+  }
+
+  static bool _nearSideBoundary(Rect box, double x) {
+    if (x < ObstacleConfig.centralLeft) {
+      return box.right >=
+          ObstacleConfig.centralLeft -
+              ObstacleConfig.sideBoundaryMargin;
+    }
+
+    if (x > ObstacleConfig.centralRight) {
+      return box.left <=
+          ObstacleConfig.centralRight +
+              ObstacleConfig.sideBoundaryMargin;
+    }
+
+    return false;
+  }
+
+  void clear() {
+    _memory.clear();
+    clearedTrackIds.clear();
+    retiredTrackIds.clear();
   }
 }

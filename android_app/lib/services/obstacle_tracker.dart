@@ -1,235 +1,376 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
+
 import '../models/obstacle_detection_result.dart';
+import 'obstacle_config.dart';
 
 class ObstacleTracker {
-  ObstacleTracker({
-    this.maxMissingAge = const Duration(milliseconds: 850),
-  });
-
-  final Duration maxMissingAge;
-
+  final Stopwatch _clock = Stopwatch()..start();
   final List<_Track> _tracks = [];
+  final Map<String, Duration> _dedupLogAt = {};
+
+  // 本張影格被 Tracker 回收的 ID。
+  // 注意：Tracker 回收不代表 Decision 已 CLEARED，
+  // 不應該拿它來清除語音紀錄。
+  final Set<int> retiredTrackIds = {};
+
   int _nextId = 1;
 
+  // 包含尚在待回收期間的 ID。
   Set<int> get activeTrackIds =>
-      _tracks.map((track) => track.id).toSet();
+      _tracks.map((t) => t.id).toSet();
 
   List<ObstacleDetectionResult> update(
     List<ObstacleDetectionResult> detections, {
-    DateTime? timestamp,
+    Duration? timestamp,
   }) {
-    final now = timestamp ?? DateTime.now();
+    final now = timestamp ?? _clock.elapsed;
 
-    // 超過 850ms 沒有再次看到，就移除追蹤
-    _tracks.removeWhere(
-      (track) =>
-          now.difference(track.lastSeen) > maxMissingAge,
-    );
+    retiredTrackIds.clear();
 
-    final usedIds = <int>{};
-    final results = <ObstacleDetectionResult>[];
+    _tracks.removeWhere((t) {
+      final expired = now - t.lastSeen >
+          ObstacleConfig.trackerDormantRecovery;
+      if (expired) retiredTrackIds.add(t.id);
+      return expired;
+    });
 
-    for (final detection in detections) {
-      _Track? matched;
-      double bestScore = -1;
+    final sorted = [...detections]
+      ..sort(
+        (a, b) => b.confidence.compareTo(a.confidence),
+      );
 
-      // 尋找是不是之前追蹤的同一個物件
-      for (final track in _tracks) {
-        if (usedIds.contains(track.id)) continue;
+    // ========== 同一影格的重複框過濾 ==========
+    final filtered = <ObstacleDetectionResult>[];
 
-        final overlap = _iou(track.box, detection.box);
+    for (final d in sorted) {
+      ObstacleDetectionResult? duplicate;
 
-        final dx =
-            track.box.center.dx - detection.box.center.dx;
-        final dy =
-            track.box.center.dy - detection.box.center.dy;
+      for (final kept in filtered) {
+        final iou = _iou(d.box, kept.box);
 
-        final centerDistance =
-            math.sqrt(dx * dx + dy * dy);
+        final distance = _distance(
+          d.box.center,
+          kept.box.center,
+        );
 
-        final oldArea =
-            track.box.width * track.box.height;
-        final newArea =
-            detection.box.width * detection.box.height;
+        final area = _areaRatio(d.box, kept.box);
 
-        final areaRatio = oldArea > 0 && newArea > 0
-            ? math.min(oldArea, newArea) /
-                math.max(oldArea, newArea)
-            : 0.0;
-
-        // 不以單幀辨識類別決定是否為同一物件
-        final plausible =
-            overlap >= 0.15 ||
-            (centerDistance <= 0.10 &&
-                areaRatio >= 0.30);
-
-        if (!plausible) continue;
-
-        final score =
-            overlap * 2 +
-            (1 - centerDistance)
-                    .clamp(0.0, 1.0)
-                    .toDouble() *
-                0.25 +
-            areaRatio * 0.10;
-
-        if (score > bestScore) {
-          bestScore = score;
-          matched = track;
+        if (iou >= ObstacleConfig.duplicateIou &&
+            distance <=
+                ObstacleConfig.duplicateCenterDistance &&
+            area >= ObstacleConfig.duplicateAreaRatio) {
+          duplicate = kept;
+          _logDuplicate(d, kept, iou, now);
+          break;
         }
       }
 
-      // 找不到既有追蹤，建立新 ID
-      if (matched == null) {
-        matched = _Track(
-          _nextId++,
-          detection.box,
-          now,
+      if (duplicate == null ||
+          !ObstacleConfig.enableCrossClassDedup) {
+        filtered.add(d);
+      }
+    }
+
+    // ========== 全影格候選配對 ==========
+    final edges = <_Edge>[];
+
+    for (var i = 0; i < filtered.length; i++) {
+      for (final t in _tracks) {
+        final missing = now - t.lastSeen;
+        final predicted = t.predictedBox(now);
+
+        final iou = _iou(predicted, filtered[i].box);
+
+        final distance = _distance(
+          predicted.center,
+          filtered[i].box.center,
         );
-        _tracks.add(matched);
+
+        final areaRatio = _areaRatio(
+          t.box,
+          filtered[i].box,
+        );
+
+        final dormant =
+            missing > ObstacleConfig.trackerNormalMatch;
+
+        final plausible = dormant
+            ? distance <=
+                    ObstacleConfig.trackerDormantMaxDistance &&
+                areaRatio >=
+                    ObstacleConfig.trackerDormantMinAreaRatio
+            : iou >= ObstacleConfig.trackerMinIou ||
+                (distance <=
+                        ObstacleConfig.trackerMaxCenterDistance &&
+                    areaRatio >=
+                        ObstacleConfig.trackerMinAreaRatio);
+
+        if (!plausible) continue;
+
+        final score = iou * 2 +
+            (1 - distance).clamp(0.0, 1.0).toDouble() *
+                0.25 +
+            areaRatio * 0.10 -
+            (dormant ? 0.30 : 0.0);
+
+        edges.add(_Edge(i, t, score));
+      }
+    }
+
+    edges.sort((a, b) => b.score.compareTo(a.score));
+
+    final assigned = <int, _Track>{};
+    final usedTracks = <int>{};
+
+    for (final e in edges) {
+      if (assigned.containsKey(e.detectionIndex) ||
+          usedTracks.contains(e.track.id)) {
+        continue;
       }
 
-      usedIds.add(matched.id);
+      assigned[e.detectionIndex] = e.track;
+      usedTracks.add(e.track.id);
+    }
 
-      // 長時間沒有連續確認，重新累積確認次數
-      if (now.difference(matched.lastSeen) >
-          const Duration(milliseconds: 800)) {
-        matched.confirmedHits = 0;
+    // ========== 更新 Track 並輸出 ==========
+    final output = <ObstacleDetectionResult>[];
+
+    for (var i = 0; i < filtered.length; i++) {
+      final d = filtered[i];
+
+      final t = assigned[i] ??
+          _Track(_nextId++, d.box, now);
+
+      if (assigned[i] == null) {
+        _tracks.add(t);
       }
 
-      matched.box = detection.box;
-      matched.lastSeen = now;
+      final gap = now - t.lastSeen;
 
-      // 信心較低的影格不累積確認次數
-      if (detection.confidence >= 0.40) {
-        matched.confirmedHits++;
-        matched.recordClass(detection.objectType);
+      if (gap > ObstacleConfig.trackerHitsResetGap) {
+        t.resetVotes();
+      }
+
+      if (d.confidence >=
+          ObstacleConfig.trackingMinConfidence) {
+        t.confirmedHits++;
+        t.recordClass(d.objectType);
+
+        if (d.box.width <=
+            ObstacleConfig.trackerReliableCenterMaxWidth) {
+          t.reliableCenterX = d.box.center.dx;
+          t.reliableCenterAt = now;
+        }
       } else {
-        matched.confirmedHits = 0;
+        t.confirmedHits = 0;
       }
 
-      // 框還不大時，保留較有意義的方向參考
-      if (detection.box.width <= 0.75) {
-        matched.reliableCenterX =
-            detection.box.center.dx;
-        matched.reliableCenterTime = now;
-      }
+      // 低信心框可幫助位置配對，但不會進入 TTC（Estimator 會過濾）。
+      t.previousBox = t.box;
+      t.previousSeen = t.lastSeen;
+      t.box = d.box;
+      t.lastSeen = now;
 
-      double? referenceX = matched.reliableCenterX;
+      final referenceValid =
+          t.reliableCenterAt != null &&
+              now - t.reliableCenterAt! <=
+                  ObstacleConfig.trackerReliableCenterAge;
 
-      // 太久以前的位置不能一直沿用
-      if (matched.reliableCenterTime == null ||
-          now.difference(matched.reliableCenterTime!) >
-              const Duration(milliseconds: 1200)) {
-        referenceX = null;
-      }
-
-      results.add(
+      output.add(
         ObstacleDetectionResult(
-          objectType: detection.objectType,
-          confidence: detection.confidence,
-
-          // 一定使用本幀真正得到的框
-          box: detection.box,
-
-          trackId: matched.id,
-          trackHits: matched.confirmedHits,
-          stableObjectType: matched.stableClass,
-          reliableCenterX: referenceX,
+          objectType: d.objectType,
+          confidence: d.confidence,
+          box: d.box,
+          trackId: t.id,
+          trackHits: t.confirmedHits,
+          stableObjectType: t.stableClass,
+          reliableCenterX:
+              referenceValid ? t.reliableCenterX : null,
         ),
       );
     }
 
-    return results;
+    return output;
   }
 
-  // 清空追蹤，例如鏡頭斷線或模型切換
-  void clear() {
-    _tracks.clear();
+  // 去重 Log 節流：同一組類別 2 秒最多印一次。
+  void _logDuplicate(
+    ObstacleDetectionResult a,
+    ObstacleDetectionResult kept,
+    double iou,
+    Duration now,
+  ) {
+    final kinds = [
+      ObstacleConfig.normalizeKind(a.objectType),
+      ObstacleConfig.normalizeKind(kept.objectType),
+    ]..sort();
+
+    final key = kinds.join('|');
+    final last = _dedupLogAt[key];
+
+    if (last != null &&
+        now - last < ObstacleConfig.dedupLogEvery) {
+      return;
+    }
+
+    _dedupLogAt[key] = now;
+
+    debugPrint(
+      '重複框檢查：'
+      '${a.objectType}(${a.confidence.toStringAsFixed(2)}) / '
+      '${kept.objectType}(${kept.confidence.toStringAsFixed(2)}), '
+      'IoU=${iou.toStringAsFixed(2)}, '
+      'boxA=${a.box}, boxB=${kept.box}, '
+      'removed=${ObstacleConfig.enableCrossClassDedup}',
+    );
+  }
+
+  static double _distance(Offset a, Offset b) =>
+      (a - b).distance;
+
+  static double _areaRatio(Rect a, Rect b) {
+    final x = a.width * a.height;
+    final y = b.width * b.height;
+
+    if (x <= 0 || y <= 0) return 0;
+
+    return math.min(x, y) / math.max(x, y);
   }
 
   static double _iou(Rect a, Rect b) {
-    final left = math.max(a.left, b.left);
-    final top = math.max(a.top, b.top);
-    final right = math.min(a.right, b.right);
-    final bottom = math.min(a.bottom, b.bottom);
+    final w = math.max(
+      0.0,
+      math.min(a.right, b.right) -
+          math.max(a.left, b.left),
+    );
 
-    final width = math.max(0.0, right - left);
-    final height = math.max(0.0, bottom - top);
+    final h = math.max(
+      0.0,
+      math.min(a.bottom, b.bottom) -
+          math.max(a.top, b.top),
+    );
 
-    final intersection = width * height;
+    final intersection = w * h;
 
-    final union =
-        a.width * a.height +
+    final union = a.width * a.height +
         b.width * b.height -
         intersection;
 
-    if (union <= 0) return 0;
-
-    return intersection / union;
+    return union > 0 ? intersection / union : 0.0;
   }
+
+  void clear() {
+    _tracks.clear();
+    retiredTrackIds.clear();
+    _dedupLogAt.clear();
+  }
+}
+
+class _Edge {
+  _Edge(this.detectionIndex, this.track, this.score);
+
+  final int detectionIndex;
+  final _Track track;
+  final double score;
 }
 
 class _Track {
   _Track(this.id, this.box, this.lastSeen);
 
   final int id;
-
   Rect box;
-  DateTime lastSeen;
+  Duration lastSeen;
+
+  Rect? previousBox;
+  Duration? previousSeen;
 
   int confirmedHits = 0;
-
   String? stableClass;
 
   double? reliableCenterX;
-  DateTime? reliableCenterTime;
+  Duration? reliableCenterAt;
 
-  final List<String> _recentClasses = [];
+  final List<String> _votes = [];
 
-  void recordClass(String rawClass) {
-    final value = rawClass.trim().toLowerCase();
+  // 預測位置僅供 ID 配對，絕不提供 TTC。
+  Rect predictedBox(Duration now) {
+    if (previousBox == null ||
+        previousSeen == null ||
+        lastSeen - previousSeen! <= Duration.zero ||
+        lastSeen - previousSeen! >
+            ObstacleConfig.trackerVelocityMaxGap) {
+      return box;
+    }
 
+    final delta =
+        (lastSeen - previousSeen!).inMicroseconds /
+            1000000.0;
+
+    final future =
+        (now - lastSeen).inMicroseconds / 1000000.0;
+
+    if (future <= 0) return box;
+
+    final vx =
+        (box.center.dx - previousBox!.center.dx) / delta;
+
+    final vy =
+        (box.center.dy - previousBox!.center.dy) / delta;
+
+    final dx = (vx * future)
+        .clamp(
+          -ObstacleConfig.trackerMaxPredictionShift,
+          ObstacleConfig.trackerMaxPredictionShift,
+        )
+        .toDouble();
+
+    final dy = (vy * future)
+        .clamp(
+          -ObstacleConfig.trackerMaxPredictionShift,
+          ObstacleConfig.trackerMaxPredictionShift,
+        )
+        .toDouble();
+
+    return box.shift(Offset(dx, dy));
+  }
+
+  void resetVotes() {
+    confirmedHits = 0;
+    stableClass = null;
+    _votes.clear();
+  }
+
+  void recordClass(String name) {
+    final value = ObstacleConfig.normalizeKind(name);
     if (value.isEmpty) return;
 
-    _recentClasses.add(value);
+    _votes.add(value);
 
-    // 只保留最近五次辨識結果
-    if (_recentClasses.length > 5) {
-      _recentClasses.removeAt(0);
+    if (_votes.length > ObstacleConfig.classVoteWindow) {
+      _votes.removeAt(0);
     }
 
-    final votes = <String, int>{};
-
-    for (final cls in _recentClasses) {
-      votes.update(
-        cls,
-        (count) => count + 1,
-        ifAbsent: () => 1,
-      );
+    // 資料不足 5 次，不猜具體名稱。
+    if (_votes.length < ObstacleConfig.classVoteWindow) {
+      stableClass = null;
+      return;
     }
 
-    final sorted = votes.entries.toList()
-      ..sort(
-        (a, b) => b.value.compareTo(a.value),
-      );
+    final count = <String, int>{};
 
-    if (sorted.isEmpty) return;
-
-    final winner = sorted.first;
-
-    // 第一次確認類別：至少三票
-    if (stableClass == null && winner.value >= 3) {
-      stableClass = winner.key;
+    for (final v in _votes) {
+      count[v] = (count[v] ?? 0) + 1;
     }
 
-    // 原本已確認類別，切換成另一類需至少四票
-    else if (stableClass != null &&
-        winner.key != stableClass &&
-        winner.value >= 4) {
-      stableClass = winner.key;
-    }
+    final best = count.entries.reduce(
+      (a, b) => a.value >= b.value ? a : b,
+    );
+
+    stableClass = best.value >= ObstacleConfig.classVoteMin
+        ? best.key
+        : null;
   }
 }
