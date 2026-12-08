@@ -32,7 +32,12 @@ async function sendAlertEmail(subject, text, toOverride) {
 
     const transporter = nodemailer.createTransport({
         service: "gmail",
-        auth: { user, pass }
+        auth: { user, pass },
+        // 2026-11-03：連不上 SMTP 時（例如雲端免費版封鎖 SMTP）幾秒內就放棄，
+        // 不要像預設那樣卡 2 分鐘，讓 App 能很快知道失敗
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 15000
     });
 
     await transporter.sendMail({ from: user, to, subject, text });

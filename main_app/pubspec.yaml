@@ -1,0 +1,46 @@
+name: bangbangblind
+description: "AI之眼幫幫盲：視障者戶外行走輔助 App"
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  cupertino_icons: ^1.0.6
+  http: ^1.2.0
+  image_picker: ^1.1.2
+  # 導航模組改接真實 GPS（2026-10-03），用來取得使用者目前位置
+  geolocator: ^14.1.1
+  # 2026-10-03：語音播報正式啟用（見 services/audio_priority_service.dart），
+  # 依 API_SPEC.md「音效優先級」規則統一管理播報
+  flutter_tts: ^4.2.5
+  # web_socket_channel: ^2.4.0
+  shared_preferences: ^2.2.3
+
+  speech_to_text: ^7.0.0
+  camera: ^0.11.0
+  uvc_android_flutter: ^0.2.4
+  lpinyin: ^2.0.3
+  # 2026-11-03：避障整合（Rouxin 的 android_app 版本）
+  ultralytics_yolo: 0.6.15
+  audioplayers: 6.4.0
+  image: ^4.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/models/best.tflite
+    - assets/models/traffic_yolov8n_v6_1280.tflite
+    - assets/models/digit_recognizer_v3_e3_fp16.tflite
+

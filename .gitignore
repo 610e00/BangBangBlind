@@ -1,0 +1,35 @@
+# 虛擬環境／相依套件
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+
+# 建置產物
+build/
+.dart_tool/
+.gradle/
+
+# 備份、紀錄、暫存
+*.bak
+*.bak_*
+*.log
+cam_log*.txt
+
+# 機密
+.env
+*.jks
+*.keystore
+key.properties
+local.properties
+
+# 給組員的修改包（另外傳，不進版控）
+人臉邏輯修改包/
+人臉邏輯修改包.zip
+
+# main_app 原本獨立 git 的備份
+_備份_main_app_git/
+
+人臉.zip
+*.zip
+_stage_face/

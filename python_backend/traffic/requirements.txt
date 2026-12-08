@@ -1,5 +1,8 @@
 ultralytics==8.4.98
 paddleocr
-paddlepaddle==3.2.2
+paddlepaddle>=3.3.0
 opencv-python-headless
 torch
+fastapi
+uvicorn[standard]
+python-multipart
